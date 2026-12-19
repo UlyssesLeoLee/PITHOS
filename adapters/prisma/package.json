@@ -1,0 +1,48 @@
+{
+  "name": "@polydb/prisma-generator",
+  "version": "0.1.0",
+  "description": "Prisma generator for PolyDB database",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "prisma-generator-polydb": "dist/index.js"
+  },
+  "prisma": {
+    "generator": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "jest",
+    "prepublishOnly": "npm run build",
+    "dev": "tsc --watch"
+  },
+  "keywords": [
+    "prisma",
+    "generator",
+    "polydb",
+    "postgresql",
+    "orm",
+    "database"
+  ],
+  "author": "PolyDB Team <team@polydb.io>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/polydb/polydb.git",
+    "directory": "adapters/prisma"
+  },
+  "peerDependencies": {
+    "prisma": "^5.0.0"
+  },
+  "devDependencies": {
+    "@prisma/generator-helper": "^5.0.0",
+    "@types/node": "^20.0.0",
+    "@types/jest": "^29.0.0",
+    "typescript": "^5.0.0",
+    "jest": "^29.0.0",
+    "ts-jest": "^29.0.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
