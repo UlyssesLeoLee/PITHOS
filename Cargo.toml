@@ -17,8 +17,49 @@ path = "src/bin/polydb.rs"
 name = "polydb-worker"
 path = "src/bin/polydb-worker.rs"
 
-[dependencies]
-
 [[bin]]
 name = "polydb-bench"
 path = "src/bin/polydb-bench.rs"
+
+[dependencies]
+# Raft consensus
+openraft = { version = "0.9", features = ["serde"] }
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+bincode = "1.3"
+
+# Async runtime
+tokio = { version = "1.38", features = ["full", "tracing"] }
+
+# Networking
+tonic = { version = "0.12", features = ["tls", "transport"] }
+prost = "0.13"
+
+# Configuration
+config = { version = "0.14", features = ["toml"] }
+
+# Metrics and observability
+prometheus = { version = "0.13", features = ["process"] }
+tracing = { version = "0.1", features = ["std"] }
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+
+# Cryptography
+ring = "0.17"
+rustls = { version = "0.23", features = ["logging", "std"] }
+webpki = { version = "0.22", features = ["alloc"] }
+
+# Utilities
+uuid = { version = "1.8", features = ["serde", "v4", "v7"] }
+anyhow = "1.0"
+thiserror = "1.0"
+bytes = "1.5"
+futures = "0.3"
+parking_lot = "0.12"
+dashmap = "5.5"
+
+# Testing
+#[dev-dependencies]
+tempfile = "3.10"
+proptest = "1.4"
