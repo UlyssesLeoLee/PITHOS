@@ -29,6 +29,8 @@ impl fmt::Display for DbError {
 
 impl std::error::Error for DbError {}
 impl From<std::io::Error> for DbError {
-    fn from(value: std::io::Error) -> Self { Self::Io(value) }
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
+    }
 }
 pub type Result<T> = std::result::Result<T, DbError>;

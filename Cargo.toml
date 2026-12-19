@@ -17,7 +17,22 @@ path = "src/bin/polydb.rs"
 name = "polydb-worker"
 path = "src/bin/polydb-worker.rs"
 
+[[bin]]
+name = "polydb-pg-gateway"
+path = "src/bin/polydb-pg-gateway.rs"
+
 [dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+tokio-rustls = "0.26"
+rustls = { version = "0.23", features = ["std", "logging"] }
+rustls-pemfile = "1.0"
+postgres-protocol = "0.5"
+bytes = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+anyhow = "1.0"
+thiserror = "1.0"
+rand = "0.8"
 
 [[bin]]
 name = "polydb-bench"
