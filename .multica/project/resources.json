@@ -1,0 +1,16 @@
+{
+  "project_id": "e901418f-5384-49ca-a10d-81ce73a1b4ce",
+  "project_title": "PITHOS",
+  "resources": [
+    {
+      "id": "e8c664d1-f8f1-4f37-9064-0453ecaea137",
+      "resource_type": "local_directory",
+      "resource_ref": {
+        "label": "PITHOS",
+        "daemon_id": "01a0905a-e0e9-7dbc-8ea4-7d96be5a572a",
+        "local_path": "F:\\PITHOS",
+        "execution_mode": "worktree"
+      }
+    }
+  ]
+}
