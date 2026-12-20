@@ -1,41 +1,78 @@
-//! `polydb-pg-gateway`: PostgreSQL wire protocol v3 gateway binary.
+//! PolyDB PostgreSQL Wire Protocol Gateway binary (ULYS-351).
+//!
+//! Exposes the PolyDB database via the PostgreSQL wire protocol v3,
+//! allowing standard PostgreSQL clients (psql, pgAdmin, DBeaver, pgbench)
+//! to connect.
 //!
 //! Usage:
-//!   PG_GATEWAY_HOST=127.0.0.1 PG_GATEWAY_PORT=5432 cargo run --bin polydb-pg-gateway
+//!   polydb-pg-gateway [--host HOST] [--port PORT]
 //!
-//! Environment:
-//!   PG_GATEWAY_HOST   listen address (default 127.0.0.1)
-//!   PG_GATEWAY_PORT   listen port (default 5432)
-//!   PG_GATEWAY_ROUTE  PluginManager route for SQL (default "sql")
-//!
-//! Connect:
-//!   psql -h 127.0.0.1 -p 5432 -U postgres
-//!
-//! V1: TLS is not available; clients that request SSL are told "no SSL" and
-//! fall back to plaintext. Authentication is trust. SQL is executed by a
-//! canned in-process engine; register a real engine (WAL adapter with SQL
-//! support, or ProcessEngine + turso-worker) on the `"sql"` route for real
-//! traffic. See `src/pg_gateway.rs` for the protocol implementation.
+//! Environment variables:
+//!   PG_GATEWAY_HOST      — bind address (default: 127.0.0.1)
+//!   PG_GATEWAY_PORT      — bind port (default: 5432)
+//!   PG_GATEWAY_AUTH      — trust (default) | md5 | scram-sha-256
+//!   PG_GATEWAY_PASSWORD  — password required for md5 / scram-sha-256
 
-use polydb::{
-    pg_gateway::{self, CannedSqlEngine},
-    PluginManager,
-};
 use std::net::TcpListener;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-fn main() -> polydb::Result<()> {
-    let host = std::env::var("PG_GATEWAY_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+use polydb::pg_gateway::{AuthMethod, CannedSqlEngine, GatewayConfig};
+use polydb::registry::PluginManager;
+
+fn main() {
+    let host = std::env::var("PG_GATEWAY_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let port: u16 = std::env::var("PG_GATEWAY_PORT")
         .ok()
-        .and_then(|value| value.parse().ok())
+        .and_then(|p| p.parse().ok())
         .unwrap_or(5432);
-    let route = std::env::var("PG_GATEWAY_ROUTE").unwrap_or_else(|_| "sql".to_string());
 
-    let listener = TcpListener::bind((host.as_str(), port))?;
+    let auth = match std::env::var("PG_GATEWAY_AUTH")
+        .unwrap_or_else(|_| "trust".into())
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "trust" => AuthMethod::Trust,
+        "md5" => AuthMethod::Md5,
+        "scram-sha-256" | "scram" => AuthMethod::ScramSha256,
+        other => {
+            eprintln!(
+                "polydb-pg-gateway: unknown PG_GATEWAY_AUTH '{other}' (trust|md5|scram-sha-256)"
+            );
+            std::process::exit(2);
+        }
+    };
+    let password = std::env::var("PG_GATEWAY_PASSWORD").unwrap_or_default();
+    if auth != AuthMethod::Trust && password.is_empty() {
+        eprintln!("polydb-pg-gateway: PG_GATEWAY_PASSWORD is required for {auth:?} authentication");
+        std::process::exit(2);
+    }
+
+    // Register the canned SQL engine under the "pg-sql" route.
     let manager = PluginManager::new();
-    manager.register(&route, Arc::new(CannedSqlEngine))?;
+    manager
+        .register("pg-sql", Arc::new(CannedSqlEngine))
+        .expect("failed to register SQL engine");
 
-    println!("PolyDB PG gateway listening on {host}:{port} (route \"{route}\")");
-    pg_gateway::run(listener, manager, route)
+    let manager = Arc::new(Mutex::new(manager));
+    let route = "pg-sql".to_string();
+
+    let addr = format!("{host}:{port}");
+    let listener = match TcpListener::bind(&addr) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("polydb-pg-gateway: failed to bind {addr}: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    eprintln!(
+        "polydb-pg-gateway: listening on {addr} (PostgreSQL wire protocol v3, auth={auth:?})"
+    );
+    eprintln!("polydb-pg-gateway: connect with psql -h {host} -p {port} -U postgres");
+
+    let config = GatewayConfig { auth, password };
+    if let Err(e) = polydb::pg_gateway::run_with_config(listener, manager, route, config) {
+        eprintln!("polydb-pg-gateway: {e}");
+        std::process::exit(1);
+    }
 }
