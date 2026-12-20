@@ -1,3 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["polydb-client", "polydb-derive"]
+
 [package]
 name = "polydb"
 version = "0.1.0"

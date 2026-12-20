@@ -1,0 +1,28 @@
+[package]
+name = "polydb-client"
+version = "0.1.0"
+edition = "2021"
+description = "Native async Rust driver for PolyDB: tokio + deadpool + rustls with PostgreSQL wire protocol v3 compatibility"
+license = "MIT"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "macros", "tracing"] }
+bytes = "1"
+deadpool = { version = "0.13", features = ["managed", "rt_tokio_1"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+webpki-roots = { version = "0.26" }
+postgres-protocol = "0.6"
+fallible-iterator = "0.2"
+ring = "0.17"
+base64 = "0.22"
+thiserror = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+serde_json = "1"
+
+[dev-dependencies]
+polydb-derive = { path = "../polydb-derive" }
