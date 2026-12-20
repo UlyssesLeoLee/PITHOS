@@ -3,20 +3,32 @@ use crate::error::Result;
 pub const PROTOCOL_VERSION: u16 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DataModel { KeyValue, Document, Relational, Graph, Vector }
+pub enum DataModel {
+    KeyValue,
+    Document,
+    Relational,
+    Graph,
+    Vector,
+}
 
 impl DataModel {
     pub fn token(self) -> &'static str {
         match self {
-            Self::KeyValue => "kv", Self::Document => "document",
-            Self::Relational => "relational", Self::Graph => "graph", Self::Vector => "vector",
+            Self::KeyValue => "kv",
+            Self::Document => "document",
+            Self::Relational => "relational",
+            Self::Graph => "graph",
+            Self::Vector => "vector",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
         match s {
-            "kv" => Some(Self::KeyValue), "document" => Some(Self::Document),
-            "relational" => Some(Self::Relational), "graph" => Some(Self::Graph),
-            "vector" => Some(Self::Vector), _ => None,
+            "kv" => Some(Self::KeyValue),
+            "document" => Some(Self::Document),
+            "relational" => Some(Self::Relational),
+            "graph" => Some(Self::Graph),
+            "vector" => Some(Self::Vector),
+            _ => None,
         }
     }
 }
@@ -32,12 +44,29 @@ pub struct Descriptor {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Put { namespace: String, key: String, value: Vec<u8> },
-    Get { namespace: String, key: String },
-    Delete { namespace: String, key: String },
-    Scan { namespace: String, prefix: String },
-    SqlExec { sql: String },
-    SqlQuery { sql: String },
+    Put {
+        namespace: String,
+        key: String,
+        value: Vec<u8>,
+    },
+    Get {
+        namespace: String,
+        key: String,
+    },
+    Delete {
+        namespace: String,
+        key: String,
+    },
+    Scan {
+        namespace: String,
+        prefix: String,
+    },
+    SqlExec {
+        sql: String,
+    },
+    SqlQuery {
+        sql: String,
+    },
     Ping,
 }
 
