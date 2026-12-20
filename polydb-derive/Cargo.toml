@@ -1,0 +1,18 @@
+[package]
+name = "polydb-derive"
+version = "0.1.0"
+edition = "2021"
+description = "Procedural macros for polydb-client: #[derive(FromRow)]"
+license = "MIT"
+
+[lib]
+proc-macro = true
+path = "src/lib.rs"
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full", "derive", "parsing", "printing"] }
+
+[dev-dependencies]
+polydb-client = { path = "../polydb-client" }
