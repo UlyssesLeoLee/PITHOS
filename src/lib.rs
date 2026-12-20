@@ -1,8 +1,9 @@
 //! PolyDB V1: deterministic, dependency-free foundation for a multi-model plugin database.
 //! This is a research baseline, not a production-grade transactional database.
 pub mod error;
-pub mod manifest;
+pub mod kms;
 pub mod model;
+pub mod manifest;
 pub mod pg_crypto;
 pub mod pg_gateway;
 pub mod process;
