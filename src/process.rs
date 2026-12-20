@@ -83,7 +83,7 @@ impl Engine for ProcessEngine {
             Command::Scan {..} => {
                 if response.args.len() % 2 != 0 { return Err(DbError::Plugin("invalid scan item count".into())); }
                 let mut items = Vec::new();
-                for pair in response.args.chunks_exact(2) {
+                for pair in response.args.as_chunks::<2>().0 {
                     items.push((str_arg(&pair[0])?, pair[1].clone()));
                 }
                 Ok(Response::Items(items))

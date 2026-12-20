@@ -7,6 +7,7 @@ pub mod process;
 pub mod registry;
 pub mod store;
 pub mod wire;
+pub mod pg_gateway;
 
 pub use error::{DbError, Result};
 pub use model::{Command, DataModel, Descriptor, Engine, Response};
