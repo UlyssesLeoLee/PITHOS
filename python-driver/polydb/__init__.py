@@ -1,11 +1,12 @@
 """polydb — PolyDB Python driver (DB-API 2.0 / PEP 249).
 
-This package is the *interface design* layer for P5.2 (Python Driver).
-It is intentionally dependency-free (Python standard library only) and
-contains no live PostgreSQL wire-protocol or P5.1 gateway integration.
-Runtime behaviour that requires a running PolyDB PG wire gateway
-(P5.1, ULYS-351) is clearly marked and raises ``NotImplementedError``
-so that no integration is ever faked.
+Pure standard-library implementation of a DB-API 2.0 compliant Python driver
+with async support (asyncpg-style), connection pooling, and COPY support.
+
+The driver speaks PostgreSQL wire protocol v3 directly to a P5.1 gateway
+(ULYS-351). Until the gateway is deployed and reachable, :func:`connect`,
+:func:`connect_async`, and :func:`create_pool` raise
+:class:`OperationalError` with a clear message — no integration is faked.
 
 Public API (PEP 249):
     connect(...)          -> Connection        (blocking)
@@ -17,9 +18,32 @@ Public API (PEP 249):
 """
 
 from . import errors
-from .connection import Connection, AsyncConnection
-from .cursor import Cursor, AsyncCursor
+from .connection import AsyncConnection, Connection
+from .cursor import AsyncCursor, Cursor
 from .pool import Pool
+from .protocol import (
+    FMT_BINARY,
+    FMT_TEXT,
+    RowDescription,
+    bind_message,
+    close_message,
+    copy_done_message,
+    copy_fail_message,
+    copy_data_message,
+    describe_message,
+    execute_message,
+    md5_password,
+    parse_message,
+    password_message,
+    query_message,
+    read_message,
+    scram_client_final_message,
+    scram_client_first_message,
+    ssl_request,
+    startup_message,
+    sync_message,
+    terminate_message,
+)
 from .types import pg_type_to_python, python_to_pg_type
 
 # PEP 249 module-level attributes
@@ -63,6 +87,28 @@ __all__ = [
     "NotSupportedError",
     "pg_type_to_python",
     "python_to_pg_type",
+    # Wire protocol (advanced / testing use)
+    "FMT_TEXT",
+    "FMT_BINARY",
+    "ssl_request",
+    "startup_message",
+    "password_message",
+    "query_message",
+    "parse_message",
+    "bind_message",
+    "describe_message",
+    "execute_message",
+    "sync_message",
+    "close_message",
+    "copy_data_message",
+    "copy_done_message",
+    "copy_fail_message",
+    "terminate_message",
+    "read_message",
+    "scram_client_first_message",
+    "scram_client_final_message",
+    "md5_password",
+    "RowDescription",
 ]
 
 
@@ -79,14 +125,21 @@ def connect(
     """Open a blocking DB-API 2.0 Connection to PolyDB.
 
     Requires P5.1 (PostgreSQL Wire Protocol Gateway) to be running and
-    reachable. Until P5.1 is merged and available, this raises
-    ``NotImplementedError`` so the missing dependency is explicit.
+    reachable at ``host:port``. If the gateway is unavailable, raises
+    :class:`OperationalError` — never faked.
     """
-    raise NotImplementedError(
-        "polydb.connect() requires the P5.1 PG wire protocol gateway "
-        "(ULYS-351) to be deployed and reachable. Not implemented yet — "
-        "see P5.1 acceptance criteria (psql/py-format connectivity)."
+    conn = Connection(
+        host=host,
+        port=port,
+        user=user,
+        password=password,
+        database=database,
+        sslmode=sslmode,
+        connect_timeout=float(connect_timeout),
     )
+    # Force connection now so failures surface immediately.
+    conn._ensure_connected()
+    return conn
 
 
 def connect_async(
@@ -101,11 +154,17 @@ def connect_async(
 ):
     """Open an async (asyncpg-style) Connection to PolyDB.
 
-    Same dependency caveat as :func:`connect`.
+    Same dependency caveat as :func:`connect`. The underlying connection is
+    established lazily on first operation.
     """
-    raise NotImplementedError(
-        "polydb.connect_async() requires the P5.1 PG wire protocol gateway "
-        "(ULYS-351) to be deployed and reachable. Not implemented yet."
+    return AsyncConnection(
+        host=host,
+        port=port,
+        user=user,
+        password=password,
+        database=database,
+        sslmode=sslmode,
+        connect_timeout=float(connect_timeout),
     )
 
 
@@ -122,9 +181,17 @@ def create_pool(
 ):
     """Create an asyncio-compatible connection pool.
 
-    Same dependency caveat as :func:`connect`.
+    Same dependency caveat as :func:`connect`. Connections are created
+    lazily on :meth:`Pool.acquire`.
     """
-    raise NotImplementedError(
-        "polydb.create_pool() requires the P5.1 PG wire protocol gateway "
-        "(ULYS-351) to be deployed and reachable. Not implemented yet."
+    return Pool(
+        min_size=min_size,
+        max_size=max_size,
+        host=host,
+        port=port,
+        user=user,
+        password=password,
+        database=database,
+        sslmode=sslmode,
+        **kwargs,
     )

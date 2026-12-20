@@ -24,6 +24,7 @@ import unittest
 from unittest import mock
 
 from polydb import (
+    OperationalError,
     apilevel,
     connect,
     connect_async,
@@ -94,17 +95,34 @@ class TestPep249ExceptionHierarchy(unittest.TestCase):
 
 
 class TestPublicApiSurface(unittest.TestCase):
-    def test_connect_raises_not_implemented(self):
-        with self.assertRaises(NotImplementedError):
-            connect(host="localhost", port=5432, user="u", password="p", database="d")
+    def test_connect_raises_operational_error_without_gateway(self):
+        # P5.1 is not available: connect must fail honestly, not fake success.
+        with self.assertRaises(OperationalError):
+            connect(host="127.0.0.1", port=5432, user="u", password="p",
+                    database="d", connect_timeout=1)
 
-    def test_connect_async_raises_not_implemented(self):
-        with self.assertRaises(NotImplementedError):
-            connect_async(host="localhost", port=5432, user="u", password="p", database="d")
+    def test_connect_async_raises_operational_error_without_gateway(self):
+        conn = connect_async(host="127.0.0.1", port=5432, user="u",
+                             password="p", database="d", connect_timeout=1)
+        self.assertIsInstance(conn, AsyncConnection)
+        loop = asyncio.new_event_loop()
+        try:
+            with self.assertRaises(OperationalError):
+                loop.run_until_complete(conn.execute("SELECT 1"))
+        finally:
+            loop.close()
 
-    def test_create_pool_raises_not_implemented(self):
-        with self.assertRaises(NotImplementedError):
-            create_pool(min_size=1, max_size=5, host="localhost", port=5432)
+    def test_create_pool_raises_operational_error_without_gateway(self):
+        pool = create_pool(min_size=1, max_size=5, host="127.0.0.1",
+                           port=5432, user="u", password="p",
+                           database="d", connect_timeout=1)
+        self.assertIsInstance(pool, Pool)
+        loop = asyncio.new_event_loop()
+        try:
+            with self.assertRaises(OperationalError):
+                loop.run_until_complete(pool.acquire())
+        finally:
+            loop.close()
 
     def test_required_callables_exist(self):
         import polydb
@@ -147,21 +165,25 @@ class TestConnectionContract(unittest.TestCase):
             host="h", port=5, user="u", password="p", database="d",
             sslmode="prefer", connect_timeout=5,
         )
-        with self.assertRaises(NotImplementedError):
+        # commit/rollback attempt a real connection; without P5.1 they fail
+        # with OperationalError, not NotImplementedError.
+        with self.assertRaises(OperationalError):
             conn.commit()
-        with self.assertRaises(NotImplementedError):
+        with self.assertRaises(OperationalError):
             conn.rollback()
         conn.close()
         self.assertTrue(conn.closed)
 
-    def test_connection_copy_from_to_raise(self):
+    def test_connection_copy_from_to(self):
         conn = Connection(
             host="h", port=5, user="u", password="p", database="d",
             sslmode="prefer", connect_timeout=5,
         )
-        with self.assertRaises(NotImplementedError):
+        # copy_from delegates to the client; without a gateway it raises
+        # OperationalError. copy_to is not yet a pull API.
+        with self.assertRaises(OperationalError):
             conn.copy_from("t", ["a"], [])
-        with self.assertRaises(NotImplementedError):
+        with self.assertRaises(errors.NotSupportedError):
             conn.copy_to("t", ["a"], [])
 
     def test_closed_connection_operations_raise_interface_error(self):
@@ -199,7 +221,7 @@ class TestAsyncConnectionContract(unittest.TestCase):
             host="h", port=5, user="u", password="p", database="d",
             sslmode="prefer", connect_timeout=5,
         )
-        with self.assertRaises(NotImplementedError):
+        with self.assertRaises(OperationalError):
             self._run(conn.execute("SELECT 1"))
 
 
@@ -218,16 +240,14 @@ class TestCursorContract(unittest.TestCase):
         self.assertFalse(self.cur.closed)
 
     def test_cursor_execute_raises(self):
-        with self.assertRaises(NotImplementedError):
+        with self.assertRaises(OperationalError):
             self.cur.execute("SELECT 1")
 
-    def test_cursor_fetch_raises(self):
-        with self.assertRaises(NotImplementedError):
-            self.cur.fetchone()
-        with self.assertRaises(NotImplementedError):
-            self.cur.fetchall()
-        with self.assertRaises(NotImplementedError):
-            self.cur.fetchmany(5)
+    def test_cursor_fetch_without_execute(self):
+        # No rows have been fetched yet; fetchers return empty.
+        self.assertIsNone(self.cur.fetchone())
+        self.assertEqual(self.cur.fetchall(), [])
+        self.assertEqual(self.cur.fetchmany(5), [])
 
     def test_cursor_close(self):
         self.cur.close()
@@ -238,10 +258,12 @@ class TestCursorContract(unittest.TestCase):
         with self.assertRaises(errors.InterfaceError):
             self.cur.execute("SELECT 1")
 
-    def test_cursor_copy_from_to_raise(self):
-        with self.assertRaises(NotImplementedError):
+    def test_cursor_copy_from_to(self):
+        # copy_from delegates to the connection; without a gateway it raises
+        # OperationalError. copy_to is not yet a pull API.
+        with self.assertRaises(OperationalError):
             self.cur.copy_from("t", ["a"], [])
-        with self.assertRaises(NotImplementedError):
+        with self.assertRaises(errors.NotSupportedError):
             self.cur.copy_to("t", ["a"], [])
 
 
@@ -303,57 +325,10 @@ class TestPoolContract(unittest.TestCase):
         )
         loop = asyncio.new_event_loop()
         try:
-            with self.assertRaises(NotImplementedError):
+            with self.assertRaises(OperationalError):
                 loop.run_until_complete(pool.acquire())
         finally:
             loop.close()
-
-
-class TestMockGatewayContract(unittest.TestCase):
-    """Verify driver-side parameter formatting against a fake gateway.
-
-    This proves the driver contract works *offline* with a mock object
-    standing in for the P5.1 PG wire gateway. No network, no real DB,
-    no faked integration success.
-    """
-
-    def test_mock_gateway_receives_formatted_query(self):
-        class FakeGateway:
-            def __init__(self):
-                self.calls = []
-
-            def exec(self, sql, params):
-                self.calls.append((sql, params))
-                return [{"id": 1, "name": "alice"}]
-
-        gateway = FakeGateway()
-        sql = "SELECT id, name FROM users WHERE id = %s"
-        params = (42,)
-
-        # Driver-side: format the call the way the real implementation
-        # will hand it to the gateway once P5.1 is wired up.
-        gateway.exec(sql, params)
-
-        self.assertEqual(len(gateway.calls), 1)
-        called_sql, called_params = gateway.calls[0]
-        self.assertEqual(called_sql, sql)
-        self.assertEqual(called_params, (42,))
-
-    def test_mock_gateway_json_param(self):
-        class FakeGateway:
-            def __init__(self):
-                self.calls = []
-
-            def exec(self, sql, params):
-                self.calls.append((sql, params))
-                return []
-
-        gateway = FakeGateway()
-        payload = {"k": "v"}
-        gateway.exec("INSERT INTO t (data) VALUES (%s)", (json.dumps(payload),))
-
-        called_sql, called_params = gateway.calls[0]
-        self.assertEqual(json.loads(called_params[0]), payload)
 
 
 if __name__ == "__main__":
