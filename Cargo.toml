@@ -30,3 +30,7 @@ path = "src/bin/polydb-bench.rs"
 [[bin]]
 name = "polydb-pg-gateway"
 path = "src/bin/polydb-pg-gateway.rs"
+
+[[bin]]
+name = "polydb-backup"
+path = "src/bin/polydb-backup.rs"
