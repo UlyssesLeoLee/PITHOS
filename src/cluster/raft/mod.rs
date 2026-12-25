@@ -36,7 +36,10 @@ pub enum Effect {
     /// Become leader: notify callers (and any transport) that we lead.
     ElectedLeader,
     /// Send `msg` to `peer`.
-    Send { peer: crate::cluster::NodeId, msg: Rpc },
+    Send {
+        peer: crate::cluster::NodeId,
+        msg: Rpc,
+    },
     /// Apply committed entries `[first_index ..= last_index]` to the state machine.
     Apply { first_index: u64, last_index: u64 },
 }
@@ -90,7 +93,11 @@ pub struct RaftNode {
 }
 
 impl RaftNode {
-    pub fn new(id: crate::cluster::NodeId, peers: Vec<crate::cluster::NodeId>, election_ticks: u64) -> Self {
+    pub fn new(
+        id: crate::cluster::NodeId,
+        peers: Vec<crate::cluster::NodeId>,
+        election_ticks: u64,
+    ) -> Self {
         let election_timeout = election_ticks.max(1);
         let mut next_index = HashMap::new();
         let mut match_index = HashMap::new();
@@ -201,8 +208,17 @@ impl RaftNode {
 
     /// Handle a RequestVote RPC from a candidate.
     pub fn request_vote(&mut self, rpc: Rpc) -> Rpc {
-        let Rpc::RequestVote { term, candidate_id, last_log_index, last_log_term } = rpc else {
-            return Rpc::RequestVoteResponse { term: self.current_term, vote_granted: false };
+        let Rpc::RequestVote {
+            term,
+            candidate_id,
+            last_log_index,
+            last_log_term,
+        } = rpc
+        else {
+            return Rpc::RequestVoteResponse {
+                term: self.current_term,
+                vote_granted: false,
+            };
         };
         let mut granted = false;
         if term > self.current_term {
@@ -226,7 +242,12 @@ impl RaftNode {
     }
 
     /// Handle a RequestVoteResponse. Caller must have received this from a peer.
-    pub fn handle_vote_response(&mut self, term: u64, vote_granted: bool, peer: &crate::cluster::NodeId) {
+    pub fn handle_vote_response(
+        &mut self,
+        term: u64,
+        vote_granted: bool,
+        peer: &crate::cluster::NodeId,
+    ) {
         if self.role != Role::Candidate {
             return;
         }
@@ -253,7 +274,8 @@ impl RaftNode {
         self.role = Role::Leader;
         self.votes.clear();
         for peer in &self.peers {
-            self.next_index.insert(peer.clone(), self.last_log_index() + 1);
+            self.next_index
+                .insert(peer.clone(), self.last_log_index() + 1);
             self.match_index.insert(peer.clone(), 0);
         }
         self.effects.push(Effect::ElectedLeader);
@@ -261,8 +283,20 @@ impl RaftNode {
 
     /// Handle an AppendEntries RPC from the leader.
     pub fn append_entries(&mut self, rpc: Rpc) -> Rpc {
-        let Rpc::AppendEntries { term, leader_id: _, prev_log_index, prev_log_term, entries, leader_commit } = rpc else {
-            return Rpc::AppendEntriesResponse { term: self.current_term, success: false, match_index: self.last_log_index() };
+        let Rpc::AppendEntries {
+            term,
+            leader_id: _,
+            prev_log_index,
+            prev_log_term,
+            entries,
+            leader_commit,
+        } = rpc
+        else {
+            return Rpc::AppendEntriesResponse {
+                term: self.current_term,
+                success: false,
+                match_index: self.last_log_index(),
+            };
         };
         let mut success = false;
         if term > self.current_term {
@@ -275,21 +309,23 @@ impl RaftNode {
             self.reset_election_timer();
             // Verify prev_log.
             if prev_log_index == 0
-                || self.log_entry_at(prev_log_index).map(|e| e.term == prev_log_term).unwrap_or(prev_log_index == 0)
+                || self
+                    .log_entry_at(prev_log_index)
+                    .map(|e| e.term == prev_log_term)
+                    .unwrap_or(prev_log_index == 0)
             {
                 success = true;
                 // Append new entries.
-                let mut insert_idx = prev_log_index as usize;
-                for entry in &entries {
-                    if insert_idx < self.log.len() && self.log[insert_idx].index == entry.index {
-                        if self.log[insert_idx].term != entry.term {
-                            self.log.truncate(insert_idx);
-                        }
+                for (insert_idx, entry) in (prev_log_index as usize..).zip(entries.iter()) {
+                    if insert_idx < self.log.len()
+                        && self.log[insert_idx].index == entry.index
+                        && self.log[insert_idx].term != entry.term
+                    {
+                        self.log.truncate(insert_idx);
                     }
                     if insert_idx >= self.log.len() || self.log[insert_idx].index != entry.index {
                         self.log.push(entry.clone());
                     }
-                    insert_idx += 1;
                 }
                 // Note: the above is a simplified append; correctness of index
                 // alignment is maintained by the invariant that entries are
@@ -307,7 +343,13 @@ impl RaftNode {
     }
 
     /// Handle an AppendEntriesResponse from a follower (leader only).
-    pub fn handle_append_response(&mut self, term: u64, success: bool, match_index: u64, peer: &crate::cluster::NodeId) {
+    pub fn handle_append_response(
+        &mut self,
+        term: u64,
+        success: bool,
+        match_index: u64,
+        peer: &crate::cluster::NodeId,
+    ) {
         if self.role != Role::Leader {
             return;
         }
@@ -334,7 +376,7 @@ impl RaftNode {
 
     fn advance_commit_index(&mut self) {
         let mut counts: HashMap<u64, usize> = HashMap::new();
-        for (_peer, &mi) in &self.match_index {
+        for &mi in self.match_index.values() {
             if mi > 0 {
                 *counts.entry(mi).or_insert(0) += 1;
             }
@@ -350,7 +392,11 @@ impl RaftNode {
         }
         if best > self.commit_index {
             // Only commit entries from the current term.
-            if self.log_entry_at(best).map(|e| e.term == self.current_term).unwrap_or(false) {
+            if self
+                .log_entry_at(best)
+                .map(|e| e.term == self.current_term)
+                .unwrap_or(false)
+            {
                 self.commit_index = best;
             }
         }
@@ -380,14 +426,22 @@ impl RaftNode {
             return Err(DbError::Busy("not leader".into()));
         }
         let index = self.last_log_index() + 1;
-        let entry = LogEntry { term: self.current_term, index, command };
+        let entry = LogEntry {
+            term: self.current_term,
+            index,
+            command,
+        };
         self.log.push(entry.clone());
         self.match_index.insert(self.id.clone(), index);
         // Replicate to followers in the background via effects.
         for peer in &self.peers {
             let ni = *self.next_index.get(peer).unwrap_or(&index);
             let prev = ni.saturating_sub(1);
-            let prev_log_term = if prev == 0 { 0 } else { self.log_entry_at(prev).map(|e| e.term).unwrap_or(0) };
+            let prev_log_term = if prev == 0 {
+                0
+            } else {
+                self.log_entry_at(prev).map(|e| e.term).unwrap_or(0)
+            };
             let entries = if ni <= self.last_log_index() {
                 self.log[(ni as usize - 1)..].to_vec()
             } else {
@@ -436,7 +490,8 @@ impl RaftNode {
     pub fn add_peer(&mut self, id: crate::cluster::NodeId) -> Result<()> {
         if !self.peers.contains(&id) {
             self.peers.push(id.clone());
-            self.next_index.insert(id.clone(), self.last_log_index() + 1);
+            self.next_index
+                .insert(id.clone(), self.last_log_index() + 1);
             self.match_index.insert(id, 0);
         }
         Ok(())
@@ -457,7 +512,10 @@ mod tests {
     fn node(id: &str, peers: &[&str]) -> RaftNode {
         RaftNode::new(
             crate::cluster::NodeId::new(id),
-            peers.iter().map(|p| crate::cluster::NodeId::new(*p)).collect(),
+            peers
+                .iter()
+                .map(|p| crate::cluster::NodeId::new(*p))
+                .collect(),
             5,
         )
     }
@@ -470,15 +528,44 @@ mod tests {
             if let Effect::Send { peer, msg } = eff {
                 if let Some(target) = others.iter_mut().find(|n| n.id() == &peer) {
                     match msg {
-                        Rpc::RequestVote { term, candidate_id, last_log_index, last_log_term } => {
-                            let resp = target.request_vote(Rpc::RequestVote { term, candidate_id, last_log_index, last_log_term });
+                        Rpc::RequestVote {
+                            term,
+                            candidate_id,
+                            last_log_index,
+                            last_log_term,
+                        } => {
+                            let resp = target.request_vote(Rpc::RequestVote {
+                                term,
+                                candidate_id,
+                                last_log_index,
+                                last_log_term,
+                            });
                             if let Rpc::RequestVoteResponse { term, vote_granted } = resp {
                                 from.handle_vote_response(term, vote_granted, &peer);
                             }
                         }
-                        Rpc::AppendEntries { term, leader_id, prev_log_index, prev_log_term, entries, leader_commit } => {
-                            let resp = target.append_entries(Rpc::AppendEntries { term, leader_id, prev_log_index, prev_log_term, entries, leader_commit });
-                            if let Rpc::AppendEntriesResponse { term, success, match_index } = resp {
+                        Rpc::AppendEntries {
+                            term,
+                            leader_id,
+                            prev_log_index,
+                            prev_log_term,
+                            entries,
+                            leader_commit,
+                        } => {
+                            let resp = target.append_entries(Rpc::AppendEntries {
+                                term,
+                                leader_id,
+                                prev_log_index,
+                                prev_log_term,
+                                entries,
+                                leader_commit,
+                            });
+                            if let Rpc::AppendEntriesResponse {
+                                term,
+                                success,
+                                match_index,
+                            } = resp
+                            {
                                 from.handle_append_response(term, success, match_index, &peer);
                             }
                         }
@@ -547,7 +634,10 @@ mod tests {
             entries: vec![],
             leader_commit: 0,
         });
-        assert!(matches!(resp, Rpc::AppendEntriesResponse { success: true, .. }));
+        assert!(matches!(
+            resp,
+            Rpc::AppendEntriesResponse { success: true, .. }
+        ));
         assert_eq!(a.role(), Role::Follower);
         assert_eq!(a.current_term, 100);
     }

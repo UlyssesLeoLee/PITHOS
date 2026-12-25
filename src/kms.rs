@@ -147,7 +147,7 @@ impl KmsClient for StubKms {
         Ok(wrapped)
     }
     fn unwrap_dek(&self, wrapped: &[u8]) -> StdResult<Vec<u8>, KmsError> {
-        if wrapped.is_empty() || wrapped.len() % BLOCK_LEN != 0 {
+        if wrapped.is_empty() || !wrapped.len().is_multiple_of(BLOCK_LEN) {
             return Err(KmsError::Corrupt("wrapped DEK is not block-aligned".into()));
         }
         let mut dek = Vec::with_capacity(wrapped.len());
@@ -218,7 +218,7 @@ impl<K: KmsClient> EnvelopeEncryption<K> {
         let (ciphertext, tag) = self
             .crypto
             .seal(dek, nonce, aad, plaintext)
-            .map_err(|e| KmsError::Crypto(e))?;
+            .map_err(KmsError::Crypto)?;
         Ok(Envelope {
             header: EnvelopeHeader {
                 version: ENVELOPE_VERSION,
@@ -235,11 +235,7 @@ impl<K: KmsClient> EnvelopeEncryption<K> {
     /// Fresh-DEK encryption is intentionally unavailable until P2.5 provides a
     /// getrandom/KMS credential source; use `encrypt_with` instead.
     #[allow(dead_code)]
-    pub fn encrypt(
-        &self,
-        _plaintext: &[u8],
-        _aad: &[u8],
-    ) -> StdResult<Envelope, KmsError> {
+    pub fn encrypt(&self, _plaintext: &[u8], _aad: &[u8]) -> StdResult<Envelope, KmsError> {
         Err(KmsError::Crypto(
             "fresh-DEK encrypt() blocked on P2.5; use encrypt_with()".into(),
         ))
@@ -257,8 +253,10 @@ impl<K: KmsClient> EnvelopeEncryption<K> {
         if dek.len() != DEK_LEN {
             return Err(KmsError::Corrupt("unwrapped DEK has wrong length".into()));
         }
-        let dek_arr: [u8; DEK_LEN] =
-            dek.as_slice().try_into().map_err(|_| KmsError::Corrupt("unwrapped DEK slice conversion failed".into()))?;
+        let dek_arr: [u8; DEK_LEN] = dek
+            .as_slice()
+            .try_into()
+            .map_err(|_| KmsError::Corrupt("unwrapped DEK slice conversion failed".into()))?;
         self.crypto
             .open(
                 &dek_arr,
@@ -299,8 +297,8 @@ const RCON: [u32; 15] = [
     0x1b000000, 0x36000000, 0x6c000000, 0xd8000000, 0xab000000, 0x4d000000, 0x9a000000,
 ];
 
-const NK: usize = 8;   // 256-bit key = 8 words
-const NR: usize = 14;  // rounds for 256-bit
+const NK: usize = 8; // 256-bit key = 8 words
+const NR: usize = 14; // rounds for 256-bit
 
 type State = [[u8; 4]; 4];
 
@@ -312,7 +310,7 @@ fn sub_word(w: u32) -> u32 {
 }
 
 fn rot_word(w: u32) -> u32 {
-    (w << 8) | (w >> 24)
+    w.rotate_left(8)
 }
 
 /// Expand a 256-bit key into `4*(NR+1)` round-key words (big-endian u32).
@@ -327,8 +325,8 @@ fn expand_key(key: &[u8; DEK_LEN]) -> [u32; 4 * (NR + 1)] {
     let mut i = NK;
     while i < w.len() {
         let mut temp = w[i - 1];
-        if i % NK == 0 {
-            temp = sub_word(rot_word(temp)) ^ RCON[(i / NK - 1) as usize];
+        if i.is_multiple_of(NK) {
+            temp = sub_word(rot_word(temp)) ^ RCON[i / NK - 1];
         } else if NK > 6 && i % NK == 4 {
             temp = sub_word(temp);
         }
@@ -362,8 +360,8 @@ fn block_from_state(s: &State) -> [u8; BLOCK_LEN] {
 fn add_round_key(s: &mut State, rk: &[u32; 4]) {
     for col in 0..4 {
         let word = rk[col];
-        for row in 0..4 {
-            s[row][col] ^= (word >> (24 - 8 * row)) as u8;
+        for (row, s_row) in s.iter_mut().enumerate() {
+            s_row[col] ^= (word >> (24 - 8 * row)) as u8;
         }
     }
 }
@@ -385,7 +383,11 @@ fn shift_rows(s: &mut State) {
 
 fn xtime(b: u8) -> u8 {
     let x = b << 1;
-    if b & 0x80 != 0 { x ^ 0x1b } else { x }
+    if b & 0x80 != 0 {
+        x ^ 0x1b
+    } else {
+        x
+    }
 }
 
 fn mix_columns(s: &mut State) {
@@ -599,7 +601,10 @@ fn inc32(block: &mut [u8; BLOCK_LEN]) {
 /// Build J0: for a 96-bit nonce, J0 = nonce || 0^31 || 1.
 fn build_j0(h: GcmBlock, nonce: &[u8]) -> StdResult<[u8; BLOCK_LEN], String> {
     if nonce.len() != NONCE_LEN {
-        return Err(format!("GCM supports 96-bit nonces only, got {} bytes", nonce.len()));
+        return Err(format!(
+            "GCM supports 96-bit nonces only, got {} bytes",
+            nonce.len()
+        ));
     }
     let mut j0 = [0u8; BLOCK_LEN];
     j0[..NONCE_LEN].copy_from_slice(nonce);
@@ -726,8 +731,9 @@ mod tests {
     use super::*;
 
     const TEST_KEY: [u8; DEK_LEN] = [
-        0x60, 0x3d, 0xeb, 0x10, 0x15, 0xca, 0x71, 0xbe, 0x2b, 0x73, 0xae, 0xf0, 0x85, 0x7d, 0x77, 0x81,
-        0x1f, 0x35, 0x2c, 0x07, 0x3b, 0x61, 0x08, 0xd7, 0x2d, 0x98, 0x10, 0xa3, 0x09, 0x14, 0xdf, 0xf9,
+        0x60, 0x3d, 0xeb, 0x10, 0x15, 0xca, 0x71, 0xbe, 0x2b, 0x73, 0xae, 0xf0, 0x85, 0x7d, 0x77,
+        0x81, 0x1f, 0x35, 0x2c, 0x07, 0x3b, 0x61, 0x08, 0xd7, 0x2d, 0x98, 0x10, 0xa3, 0x09, 0x14,
+        0xdf, 0xf9,
     ];
 
     fn hex(s: &str) -> Vec<u8> {
@@ -756,14 +762,19 @@ mod tests {
         // AES-256-ECB single block (independent of GCM path):
         // key 603deb...14dff9, plaintext 001122...ddeeff ->
         // ciphertext 2fba88c3bb12c3e7892f00d35618b07a  (Python `cryptography` ECB)
-        let key: [u8; DEK_LEN] = hex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff9")
-            .as_slice()
-            .try_into()
-            .unwrap();
+        let key: [u8; DEK_LEN] =
+            hex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff9")
+                .as_slice()
+                .try_into()
+                .unwrap();
         let mut block = block128("00112233445566778899aabbccddeeff");
         aes256_encrypt_block(&key, &mut block);
         let expected = hex("2fba88c3bb12c3e7892f00d35618b07a");
-        assert_eq!(block.as_slice(), expected.as_slice(), "AES-256 ECB block mismatch");
+        assert_eq!(
+            block.as_slice(),
+            expected.as_slice(),
+            "AES-256 ECB block mismatch"
+        );
     }
 
     #[test]
@@ -785,13 +796,16 @@ mod tests {
         let nonce = nonce12("000102030405060708090a0b");
         let aad = hex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
         let pt = b"Hello, KMS envelope encryption!";
-        let ct_expected =
-            hex("7515bc301b251069a3be7e2a4590b03eec9efdce44764853883e3d63f2d442");
+        let ct_expected = hex("7515bc301b251069a3be7e2a4590b03eec9efdce44764853883e3d63f2d442");
         let tag_expected = block128("cf1bce97850f45f1624ee78b457eff80");
 
         let gcm = Aes256Gcm;
         let (ct, tag) = gcm.seal(&key, &nonce, &aad, pt).unwrap();
-        assert_eq!(ct.as_slice(), ct_expected.as_slice(), "GCM ciphertext mismatch");
+        assert_eq!(
+            ct.as_slice(),
+            ct_expected.as_slice(),
+            "GCM ciphertext mismatch"
+        );
         assert_eq!(tag, tag_expected, "GCM tag mismatch");
     }
 
@@ -861,7 +875,11 @@ mod tests {
         let tag_expected = block128("c9e4482c7a8f7c58c545ba958ab1f64f");
         let gcm = Aes256Gcm;
         let (ct, tag) = gcm.seal(&key, &nonce, &aad, pt).unwrap();
-        assert_eq!(ct.as_slice(), ct_expected.as_slice(), "GCM multi-block ciphertext mismatch");
+        assert_eq!(
+            ct.as_slice(),
+            ct_expected.as_slice(),
+            "GCM multi-block ciphertext mismatch"
+        );
         assert_eq!(tag, tag_expected, "GCM multi-block tag mismatch");
     }
 
@@ -869,9 +887,9 @@ mod tests {
     fn stub_kms_wrap_unwrap_roundtrip() {
         let kms = StubKms::new("test-key", TEST_KEY);
         let dek: [u8; DEK_LEN] = [
-            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
-            0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
-            0xee, 0xff,
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+            0xcc, 0xdd, 0xee, 0xff,
         ];
         let wrapped = kms.wrap_dek(&dek).unwrap();
         let unwrapped = kms.unwrap_dek(&wrapped).unwrap();
@@ -892,9 +910,9 @@ mod tests {
         let aad = b"backup:ulys-360:segment-0001";
         let plaintext = b"WAL segment payload to be envelope-encrypted";
         let dek: [u8; DEK_LEN] = [
-            0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
-            0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
-            0x88, 0x99,
+            0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+            0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+            0x66, 0x77, 0x88, 0x99,
         ];
         let nonce = nonce12("000102030405060708090a0b");
         let envelope = enc

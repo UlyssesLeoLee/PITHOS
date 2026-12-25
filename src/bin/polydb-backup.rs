@@ -343,10 +343,7 @@ fn cmd_list(backup_dir: &Path) -> Result<()> {
         println!("no backups");
         return Ok(());
     }
-    println!(
-        "{:<28} {:<28} {:<10} {}",
-        "id", "created_at", "size", "source"
-    );
+    println!("{:<28} {:<28} {:<10} source", "id", "created_at", "size");
     println!("{}", "-".repeat(90));
     for (id, path) in &backups {
         let fields = read_manifest(path).map_err(|e| format!("read manifest for {id}: {e}"))?;
@@ -390,9 +387,9 @@ fn cmd_verify(backup_dir: &Path, id: &str) -> Result<()> {
     }
 
     let sidecar = fs::read_to_string(dest.join(CHECKSUM_NAME)).ok();
-    let sidecar_ok = sidecar.as_ref().map_or(false, |s| {
-        s.starts_with(&format!("{expected_sha}  {WAL_COPY_NAME}"))
-    });
+    let sidecar_ok = sidecar
+        .as_ref()
+        .is_some_and(|s| s.starts_with(&format!("{expected_sha}  {WAL_COPY_NAME}")));
 
     println!(
         "verify OK: id={} sha256={} size={} sidecar={}",
@@ -447,12 +444,16 @@ fn stream_id(wal_path: &Path) -> Result<String> {
     let abs = if wal_path.is_absolute() {
         wal_path.to_path_buf()
     } else {
-        std::env::current_dir().map_err(|e| format!("current dir: {e}"))?.join(wal_path)
+        std::env::current_dir()
+            .map_err(|e| format!("current dir: {e}"))?
+            .join(wal_path)
     };
     let mut norm = PathBuf::new();
     for c in abs.components() {
         match c {
-            std::path::Component::ParentDir => { norm.pop(); }
+            std::path::Component::ParentDir => {
+                norm.pop();
+            }
             std::path::Component::CurDir => {}
             c => norm.push(c.as_os_str()),
         }
@@ -718,7 +719,8 @@ mod tests {
     fn tempdir() -> PathBuf {
         static NEXT_DIR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("polydb-backup-test-{}-{}", std::process::id(), n));
+        let dir =
+            std::env::temp_dir().join(format!("polydb-backup-test-{}-{}", std::process::id(), n));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -793,7 +795,7 @@ mod tests {
         let backup_dir = root.join("backups");
         let part1 = wal_with(&[frame(1, "ns", "k1", b"v1")]);
         fs::write(&wal, &part1).unwrap();
-    eprintln!("BREAD wal written");
+        eprintln!("BREAD wal written");
         cmd_ship(&wal, &backup_dir).unwrap();
 
         let id = stream_id_of(&wal);
@@ -820,7 +822,7 @@ mod tests {
         let backup_dir = root.join("backups");
         let part1 = wal_with(&[frame(1, "ns", "k1", b"v1")]);
         fs::write(&wal, &part1).unwrap();
-    eprintln!("BREAD wal written");
+        eprintln!("BREAD wal written");
         cmd_ship(&wal, &backup_dir).unwrap();
         cmd_ship(&wal, &backup_dir).unwrap(); // second shipment: nothing new
         let id = stream_id_of(&wal);
@@ -836,7 +838,7 @@ mod tests {
         let backup_dir = root.join("backups");
         let part1 = wal_with(&[frame(1, "ns", "k1", b"v1")]);
         fs::write(&wal, &part1).unwrap();
-    eprintln!("BREAD wal written");
+        eprintln!("BREAD wal written");
         cmd_ship(&wal, &backup_dir).unwrap();
         fs::write(&wal, b"PDB1short").unwrap();
         assert!(cmd_ship(&wal, &backup_dir).is_err());
