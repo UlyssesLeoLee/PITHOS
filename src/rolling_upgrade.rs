@@ -30,7 +30,11 @@ pub struct Version {
 impl Version {
     /// The current in-tree protocol version (model::PROTOCOL_VERSION == 1).
     pub fn protocol() -> Self {
-        Self { major: 1, minor: 0, patch: 0 }
+        Self {
+            major: 1,
+            minor: 0,
+            patch: 0,
+        }
     }
 
     /// Compatible if the major version matches (minor/patch are additive).
@@ -152,9 +156,10 @@ impl RollingUpgrade {
     /// The upgrade order that preserves quorum: nodes are listed deterministically
     /// and the quorum guard in `step` ensures a majority stays available.
     pub fn plan(&self) -> Result<UpgradePlan> {
-        let nodes = self.nodes.read().map_err(|_| {
-            DbError::Plugin("rolling upgrade node lock poisoned".into())
-        })?;
+        let nodes = self
+            .nodes
+            .read()
+            .map_err(|_| DbError::Plugin("rolling upgrade node lock poisoned".into()))?;
         let mut order: Vec<NodeId> = nodes.keys().cloned().collect();
         order.sort();
         Ok(UpgradePlan {
@@ -175,9 +180,10 @@ impl RollingUpgrade {
     /// Precondition: the node is Pending, and draining it keeps a majority available.
     pub fn drain(&self, id: &NodeId) -> Result<()> {
         let total = {
-            let nodes = self.nodes.read().map_err(|_| {
-                DbError::Plugin("rolling upgrade node lock poisoned".into())
-            })?;
+            let nodes = self
+                .nodes
+                .read()
+                .map_err(|_| DbError::Plugin("rolling upgrade node lock poisoned".into()))?;
             nodes.len()
         };
         let majority = self.majority(total);
@@ -188,15 +194,17 @@ impl RollingUpgrade {
                 total - 1
             )));
         }
-        let mut nodes = self.nodes.write().map_err(|_| {
-            DbError::Plugin("rolling upgrade node lock poisoned".into())
-        })?;
-        let record = nodes.get_mut(id).ok_or_else(|| {
-            DbError::Invalid(format!("node {id} is not registered for upgrade"))
-        })?;
+        let mut nodes = self
+            .nodes
+            .write()
+            .map_err(|_| DbError::Plugin("rolling upgrade node lock poisoned".into()))?;
+        let record = nodes
+            .get_mut(id)
+            .ok_or_else(|| DbError::Invalid(format!("node {id} is not registered for upgrade")))?;
         if record.state != NodeState::Pending {
             return Err(DbError::Invalid(format!(
-                "node {id} is not Pending (state={:?})", record.state
+                "node {id} is not Pending (state={:?})",
+                record.state
             )));
         }
         self.cluster
@@ -210,15 +218,17 @@ impl RollingUpgrade {
     /// Switch the node to the target version.
     /// Precondition: the node is Draining.
     pub fn upgrade(&self, id: &NodeId) -> Result<()> {
-        let mut nodes = self.nodes.write().map_err(|_| {
-            DbError::Plugin("rolling upgrade node lock poisoned".into())
-        })?;
-        let record = nodes.get_mut(id).ok_or_else(|| {
-            DbError::Invalid(format!("node {id} is not registered for upgrade"))
-        })?;
+        let mut nodes = self
+            .nodes
+            .write()
+            .map_err(|_| DbError::Plugin("rolling upgrade node lock poisoned".into()))?;
+        let record = nodes
+            .get_mut(id)
+            .ok_or_else(|| DbError::Invalid(format!("node {id} is not registered for upgrade")))?;
         if record.state != NodeState::Draining {
             return Err(DbError::Invalid(format!(
-                "node {id} is not Draining (state={:?})", record.state
+                "node {id} is not Draining (state={:?})",
+                record.state
             )));
         }
         record.version = self.target;
@@ -230,9 +240,10 @@ impl RollingUpgrade {
     /// Precondition: the node is Upgraded.
     pub fn rejoin(&self, id: &NodeId) -> Result<()> {
         let (node, is_upgraded) = {
-            let nodes = self.nodes.read().map_err(|_| {
-                DbError::Plugin("rolling upgrade node lock poisoned".into())
-            })?;
+            let nodes = self
+                .nodes
+                .read()
+                .map_err(|_| DbError::Plugin("rolling upgrade node lock poisoned".into()))?;
             let record = nodes.get(id).ok_or_else(|| {
                 DbError::Invalid(format!("node {id} is not registered for upgrade"))
             })?;
@@ -251,12 +262,13 @@ impl RollingUpgrade {
             .read()
             .map_err(|_| DbError::Plugin("cluster lock poisoned".into()))?
             .health()?;
-        let mut nodes = self.nodes.write().map_err(|_| {
-            DbError::Plugin("rolling upgrade node lock poisoned".into())
-        })?;
-        let record = nodes.get_mut(id).ok_or_else(|| {
-            DbError::Invalid(format!("node {id} is not registered for upgrade"))
-        })?;
+        let mut nodes = self
+            .nodes
+            .write()
+            .map_err(|_| DbError::Plugin("rolling upgrade node lock poisoned".into()))?;
+        let record = nodes
+            .get_mut(id)
+            .ok_or_else(|| DbError::Invalid(format!("node {id} is not registered for upgrade")))?;
         record.state = NodeState::Complete;
         Ok(())
     }
@@ -266,12 +278,13 @@ impl RollingUpgrade {
     pub fn step(&self, id: &NodeId) -> Result<StepOutcome> {
         // Re-check quorum and preconditions before committing to the node.
         {
-            let nodes = self.nodes.read().map_err(|_| {
-                DbError::Plugin("rolling upgrade node lock poisoned".into())
-            })?;
+            let nodes = self
+                .nodes
+                .read()
+                .map_err(|_| DbError::Plugin("rolling upgrade node lock poisoned".into()))?;
             let total = nodes.len();
             let record = match nodes.get(id) {
-                Some(r) => r.clone(),
+                Some(r) => r,
                 None => {
                     return Ok(StepOutcome::Blocked {
                         node: id.clone(),
@@ -314,7 +327,9 @@ impl RollingUpgrade {
                 Some(_) | None => continue,
             }
             match self.step(id)? {
-                StepOutcome::NodeComplete(_) => outcomes.push(StepOutcome::NodeComplete(id.clone())),
+                StepOutcome::NodeComplete(_) => {
+                    outcomes.push(StepOutcome::NodeComplete(id.clone()))
+                }
                 StepOutcome::Blocked { .. } => break,
             }
         }
@@ -362,9 +377,18 @@ mod tests {
         ClusterConfig {
             node_id: NodeId::new("n1"),
             nodes: vec![
-                Node { id: NodeId::new("n1"), address: "127.0.0.1:1".into() },
-                Node { id: NodeId::new("n2"), address: "127.0.0.1:2".into() },
-                Node { id: NodeId::new("n3"), address: "127.0.0.1:3".into() },
+                Node {
+                    id: NodeId::new("n1"),
+                    address: "127.0.0.1:1".into(),
+                },
+                Node {
+                    id: NodeId::new("n2"),
+                    address: "127.0.0.1:2".into(),
+                },
+                Node {
+                    id: NodeId::new("n3"),
+                    address: "127.0.0.1:3".into(),
+                },
             ],
             election_ticks: 5,
             ..Default::default()
@@ -373,10 +397,28 @@ mod tests {
 
     #[test]
     fn new_creates_all_nodes_pending_on_current_version() {
-        let u = RollingUpgrade::new(three_node_config(), Version { major: 1, minor: 1, patch: 0 }).unwrap();
+        let u = RollingUpgrade::new(
+            three_node_config(),
+            Version {
+                major: 1,
+                minor: 1,
+                patch: 0,
+            },
+        )
+        .unwrap();
         let plan = u.plan().unwrap();
-        assert_eq!(plan.order, vec![NodeId::new("n1"), NodeId::new("n2"), NodeId::new("n3")]);
-        assert_eq!(plan.target, Version { major: 1, minor: 1, patch: 0 });
+        assert_eq!(
+            plan.order,
+            vec![NodeId::new("n1"), NodeId::new("n2"), NodeId::new("n3")]
+        );
+        assert_eq!(
+            plan.target,
+            Version {
+                major: 1,
+                minor: 1,
+                patch: 0
+            }
+        );
         for id in ["n1", "n2", "n3"] {
             assert_eq!(u.node_state(&NodeId::new(id)), Some(NodeState::Pending));
         }
@@ -391,7 +433,11 @@ mod tests {
     fn incompatible_target_is_rejected() {
         let result = RollingUpgrade::new(
             three_node_config(),
-            Version { major: 2, minor: 0, patch: 0 },
+            Version {
+                major: 2,
+                minor: 0,
+                patch: 0,
+            },
         );
         assert!(result.is_err());
         if let Err(e) = result {
@@ -401,15 +447,32 @@ mod tests {
 
     #[test]
     fn step_advances_node_through_drain_upgrade_rejoin() {
-        let u = RollingUpgrade::new(three_node_config(), Version { major: 1, minor: 1, patch: 0 }).unwrap();
+        let u = RollingUpgrade::new(
+            three_node_config(),
+            Version {
+                major: 1,
+                minor: 1,
+                patch: 0,
+            },
+        )
+        .unwrap();
         match u.step(&NodeId::new("n1")).unwrap() {
             StepOutcome::NodeComplete(id) => assert_eq!(id, NodeId::new("n1")),
             StepOutcome::Blocked { .. } => panic!("expected n1 to complete"),
         }
         assert_eq!(u.node_state(&NodeId::new("n1")), Some(NodeState::Complete));
         assert_eq!(
-            u.nodes.read().unwrap().get(&NodeId::new("n1")).unwrap().version,
-            Version { major: 1, minor: 1, patch: 0 }
+            u.nodes
+                .read()
+                .unwrap()
+                .get(&NodeId::new("n1"))
+                .unwrap()
+                .version,
+            Version {
+                major: 1,
+                minor: 1,
+                patch: 0
+            }
         );
         let status = u.status();
         assert_eq!(status.complete, 1);
@@ -418,7 +481,15 @@ mod tests {
 
     #[test]
     fn upgrade_and_reject_wrong_order() {
-        let u = RollingUpgrade::new(three_node_config(), Version { major: 1, minor: 1, patch: 0 }).unwrap();
+        let u = RollingUpgrade::new(
+            three_node_config(),
+            Version {
+                major: 1,
+                minor: 1,
+                patch: 0,
+            },
+        )
+        .unwrap();
         // upgrade() on a Pending node must fail.
         assert!(u.upgrade(&NodeId::new("n1")).is_err());
         // rejoin() on a Pending node must fail.
@@ -432,7 +503,15 @@ mod tests {
 
     #[test]
     fn step_all_completes_all_nodes_one_at_a_time() {
-        let u = RollingUpgrade::new(three_node_config(), Version { major: 1, minor: 1, patch: 0 }).unwrap();
+        let u = RollingUpgrade::new(
+            three_node_config(),
+            Version {
+                major: 1,
+                minor: 1,
+                patch: 0,
+            },
+        )
+        .unwrap();
         let outcomes = u.step_all().unwrap();
         // A 3-node cluster keeps a majority (2) available while one node is
         // drained, so all three nodes can be upgraded one at a time.
@@ -441,8 +520,17 @@ mod tests {
         assert!(u.is_complete());
         for id in ["n1", "n2", "n3"] {
             assert_eq!(
-                u.nodes.read().unwrap().get(&NodeId::new(id)).unwrap().version,
-                Version { major: 1, minor: 1, patch: 0 }
+                u.nodes
+                    .read()
+                    .unwrap()
+                    .get(&NodeId::new(id))
+                    .unwrap()
+                    .version,
+                Version {
+                    major: 1,
+                    minor: 1,
+                    patch: 0
+                }
             );
         }
     }
@@ -451,11 +539,22 @@ mod tests {
     fn single_node_cluster_cannot_keep_quorum() {
         let config = ClusterConfig {
             node_id: NodeId::new("n1"),
-            nodes: vec![Node { id: NodeId::new("n1"), address: "127.0.0.1:1".into() }],
+            nodes: vec![Node {
+                id: NodeId::new("n1"),
+                address: "127.0.0.1:1".into(),
+            }],
             election_ticks: 5,
             ..Default::default()
         };
-        let u = RollingUpgrade::new(config, Version { major: 1, minor: 1, patch: 0 }).unwrap();
+        let u = RollingUpgrade::new(
+            config,
+            Version {
+                major: 1,
+                minor: 1,
+                patch: 0,
+            },
+        )
+        .unwrap();
         match u.step(&NodeId::new("n1")).unwrap() {
             StepOutcome::Blocked { reason, .. } => assert!(reason.contains("quorum")),
             StepOutcome::NodeComplete(_) => panic!("single node cannot drain and keep quorum"),
@@ -468,13 +567,27 @@ mod tests {
         let config = ClusterConfig {
             node_id: NodeId::new("n1"),
             nodes: vec![
-                Node { id: NodeId::new("n1"), address: "127.0.0.1:1".into() },
-                Node { id: NodeId::new("n2"), address: "127.0.0.1:2".into() },
+                Node {
+                    id: NodeId::new("n1"),
+                    address: "127.0.0.1:1".into(),
+                },
+                Node {
+                    id: NodeId::new("n2"),
+                    address: "127.0.0.1:2".into(),
+                },
             ],
             election_ticks: 5,
             ..Default::default()
         };
-        let u = RollingUpgrade::new(config, Version { major: 1, minor: 1, patch: 0 }).unwrap();
+        let u = RollingUpgrade::new(
+            config,
+            Version {
+                major: 1,
+                minor: 1,
+                patch: 0,
+            },
+        )
+        .unwrap();
         match u.step(&NodeId::new("n1")).unwrap() {
             StepOutcome::Blocked { reason, .. } => assert!(reason.contains("quorum")),
             StepOutcome::NodeComplete(_) => panic!("two-node cluster cannot drain and keep quorum"),

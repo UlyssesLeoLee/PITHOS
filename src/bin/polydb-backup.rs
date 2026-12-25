@@ -12,16 +12,26 @@
 //!   replay   — PITR: replay a shipped stream up to a byte offset (LSN analog)
 //!   cloud    — create/list/get/delete base backups on an object store (ULYS-359)
 //!
+//! ULYS-362 additions (pure std, no crates.io):
+//!   create --compress   — LZSS block compression (PDC1 container, 64 KiB blocks)
+//!   restore --threads N — parallel block decompression on restore
+//!   verify-all          — verify every backup in parallel
+//!   retain              — retention policies: --keep-last / --keep-days / --gfs
+//!   watch               — continuous scheduling: ship + periodic base backup +
+//!                         retention + per-cycle metrics / lag alerts
+//!
 //! V1 (create/list/verify/restore/delete) is the skeleton for ULYS-357.
 //! `ship`/`replay` deliver ULYS-361: incremental WAL shipping and point-in-time
-//! recovery on the local filesystem. Cloud object-store (S3/GCS/Azure) is ULYS-359,
-//! KMS envelope encryption is ULYS-360; both can wrap this stream format later.
+//! recovery on the local filesystem. KMS envelope encryption is ULYS-360 and can
+//! wrap this stream format later.
 //!
 //! V2-cloud (ULYS-359): `cloud create/list/get/delete` store base backups on the
 //! polydb::object_store abstraction with the same <id>/{wal.bin,manifest,sha256.txt}
-//! layout. Backends: fs (bucket = root dir) and memory (process-local, tests/demos)
-//! work offline; s3/gcs/azure fail closed until the cloud adapter + P2.5 credentials
-//! land (tracked as a follow-up under ULYS-357).
+//! layout (uncompressed). Backends: fs (bucket = root dir) and memory (process-local,
+//! tests/demos) work offline; s3/gcs/azure fail closed until the cloud adapter +
+//! P2.5 credentials land (tracked as a follow-up under ULYS-357).
+//! Compression applies to base backups; shipped streams stay raw so that
+//! frame-level PITR (`replay --to-offset`) keeps working on the stream bytes.
 //!
 //! WAL format (src/store.rs): frames of [MAGIC "PDB1"][len u32 LE][payload][crc32 u32 LE].
 //! `ship` copies only bytes appended since the last shipment (position tracked in a
@@ -34,7 +44,7 @@
 //! Stream layout: `<backup-dir>/.ship/<stream-id>/{state, wal.bin}` where
 //! stream-id = SHA-256 of the source WAL's canonical path.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -55,7 +65,7 @@ const SHIP_STATE_NAME: &str = "state";
 type Result<T> = std::result::Result<T, String>;
 
 fn usage() -> &'static str {
-    "Usage:\n  polydb-backup create <wal-path> <backup-dir>\n  polydb-backup list <backup-dir>\n  polydb-backup verify <backup-dir> <backup-id>\n  polydb-backup restore <backup-dir> <backup-id> <out-dir>\n  polydb-backup delete <backup-dir> <backup-id>\n  polydb-backup ship <wal-path> <backup-dir>\n  polydb-backup replay <backup-dir> <stream-id> <out-dir> [--to-offset N]\n  polydb-backup cloud create --storage <fs|memory|s3|gcs|azure> --bucket <name> --wal <path>\n  polydb-backup cloud list   --storage <fs|memory|s3|gcs|azure> --bucket <name>\n  polydb-backup cloud get    --storage <fs|memory|s3|gcs|azure> --bucket <name> --key <key> --out <path>\n  polydb-backup cloud delete --storage <fs|memory|s3|gcs|azure> --bucket <name> --key <key>\n\ncloud backends: fs treats --bucket as the root directory; memory is process-local\n(tests/demos only). s3/gcs/azure fail closed until the cloud adapter and P2.5\ncredentials are available.\n"
+    "Usage:\n  polydb-backup create <wal-path> <backup-dir> [--compress]\n  polydb-backup list <backup-dir>\n  polydb-backup verify <backup-dir> <backup-id>\n  polydb-backup verify-all <backup-dir> [--threads N]\n  polydb-backup restore <backup-dir> <backup-id> <out-dir> [--threads N]\n  polydb-backup delete <backup-dir> <backup-id>\n  polydb-backup retain <backup-dir> [--keep-last N] [--keep-days D] [--gfs] [--dry-run]\n  polydb-backup ship <wal-path> <backup-dir>\n  polydb-backup replay <backup-dir> <stream-id> <out-dir> [--to-offset N]\n  polydb-backup watch <wal-path> <backup-dir> --interval-secs N [--cycles M] [--compress] [--base-every C] [--keep-last K] [--lag-alert-bytes B]\n  polydb-backup cloud create --storage <fs|memory|s3|gcs|azure> --bucket <name> --wal <path>\n  polydb-backup cloud list   --storage <fs|memory|s3|gcs|azure> --bucket <name>\n  polydb-backup cloud get    --storage <fs|memory|s3|gcs|azure> --bucket <name> --key <key> --out <path>\n  polydb-backup cloud delete --storage <fs|memory|s3|gcs|azure> --bucket <name> --key <key>\n"
 }
 
 // ---------- SHA-256 (pure std, FIPS 180-4) ----------
@@ -342,21 +352,68 @@ fn build_backup_payload(wal_path: &Path) -> Result<BackupPayload> {
     })
 }
 
-fn cmd_create(wal_path: &Path, backup_dir: &Path) -> Result<()> {
-    let p = build_backup_payload(wal_path)?;
-    let dest = backup_subdir(backup_dir, &p.id);
+fn cmd_create(wal_path: &Path, backup_dir: &Path, compress: bool) -> Result<()> {
+    if !wal_path.is_file() {
+        return Err(format!("source WAL not found: {}", wal_path.display()));
+    }
+    let mut file = File::open(wal_path).map_err(|e| format!("open source WAL: {e}"))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| format!("read source WAL: {e}"))?;
+    let digest = sha256_of(&bytes);
+    let digest_hex = hex_encode(&digest);
+
+    let magic = if bytes.len() >= 4 {
+        String::from_utf8_lossy(&bytes[..4]).to_string()
+    } else {
+        "<short>".to_string()
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let id = backup_id();
+    let created_at = rfc3339(now.as_secs(), now.subsec_nanos());
+
+    let dest = backup_subdir(backup_dir, &id);
     fs::create_dir_all(&dest).map_err(|e| format!("create backup dir: {e}"))?;
-    fs::write(dest.join(WAL_COPY_NAME), &p.bytes).map_err(|e| format!("write wal.bin: {e}"))?;
-    fs::write(dest.join(CHECKSUM_NAME), checksum_string(&p.digest_hex))
-        .map_err(|e| format!("write checksums: {e}"))?;
-    write_manifest(&dest, &p.fields)?;
+
+    let (stored, compression) = if compress {
+        (compress_container(&bytes), "lzss-block-v1")
+    } else {
+        (bytes.clone(), "none")
+    };
+    fs::write(dest.join(WAL_COPY_NAME), &stored).map_err(|e| format!("write wal.bin: {e}"))?;
+
+    let stored_hex = hex_encode(&sha256_of(&stored));
+    let checksum = if compress {
+        format!("{stored_hex}  {WAL_COPY_NAME}\n{digest_hex}  wal.uncompressed\n")
+    } else {
+        format!("{digest_hex}  {WAL_COPY_NAME}\n")
+    };
+    fs::write(dest.join(CHECKSUM_NAME), checksum).map_err(|e| format!("write checksums: {e}"))?;
+
+    let mut fields = BTreeMap::new();
+    fields.insert("id".into(), id.clone());
+    fields.insert("created_at".into(), created_at.clone());
+    fields.insert("format".into(), BACKUP_FORMAT.into());
+    fields.insert("source".into(), wal_path_display(wal_path));
+    fields.insert("source_sha256".into(), digest_hex.clone());
+    fields.insert("source_size".into(), bytes.len().to_string());
+    fields.insert("magic".into(), magic);
+    fields.insert("compression".into(), compression.into());
+    fields.insert("stored_size".into(), stored.len().to_string());
+    fields.insert("stored_sha256".into(), stored_hex);
+    write_manifest(&dest, &fields)?;
+
     println!(
-        "backup created: id={} created_at={} source={} size={} sha256={}",
-        p.id,
-        p.created_at,
+        "backup created: id={} created_at={} source={} size={} sha256={} compression={} stored_size={}",
+        id,
+        created_at,
         wal_path.display(),
-        p.bytes.len(),
-        p.digest_hex
+        bytes.len(),
+        digest_hex,
+        compression,
+        stored.len()
     );
     Ok(())
 }
@@ -413,7 +470,21 @@ fn cmd_verify(backup_dir: &Path, id: &str) -> Result<()> {
         .map_err(|e| format!("invalid source_size in manifest: {e}"))?;
 
     let wal_path = dest.join(WAL_COPY_NAME);
-    let bytes = fs::read(&wal_path).map_err(|e| format!("read wal.bin: {e}"))?;
+    let stored = fs::read(&wal_path).map_err(|e| format!("read wal.bin: {e}"))?;
+    let compressed = stored.starts_with(COMPRESS_MAGIC);
+    if let Some(recorded) = fields.get("stored_sha256") {
+        let actual_stored = hex_encode(&sha256_of(&stored));
+        if actual_stored != *recorded {
+            return Err(format!(
+                "stored sha256 mismatch for {id}: manifest={recorded} actual={actual_stored}"
+            ));
+        }
+    }
+    let bytes = if compressed {
+        decompress_container(&stored, 1)?
+    } else {
+        stored.clone()
+    };
     if bytes.len() != expected_size {
         return Err(format!(
             "size mismatch for {id}: manifest={} actual={}",
@@ -429,35 +500,55 @@ fn cmd_verify(backup_dir: &Path, id: &str) -> Result<()> {
     }
 
     let sidecar = fs::read_to_string(dest.join(CHECKSUM_NAME)).ok();
-    let sidecar_ok = sidecar.as_ref().map_or(false, |s| {
-        s.starts_with(&format!("{expected_sha}  {WAL_COPY_NAME}"))
-    });
+    let sidecar_prefix = if compressed {
+        format!(
+            "{}  {WAL_COPY_NAME}",
+            fields
+                .get("stored_sha256")
+                .map(|s| s.as_str())
+                .unwrap_or("")
+        )
+    } else {
+        format!("{expected_sha}  {WAL_COPY_NAME}")
+    };
+    let sidecar_ok = sidecar
+        .as_ref()
+        .map_or(false, |s| s.starts_with(&sidecar_prefix));
 
     println!(
-        "verify OK: id={} sha256={} size={} sidecar={}",
+        "verify OK: id={} sha256={} size={} sidecar={} compression={}",
         id,
         actual,
         bytes.len(),
-        sidecar_ok
+        sidecar_ok,
+        if compressed { "lzss-block-v1" } else { "none" }
     );
     Ok(())
 }
 
-fn cmd_restore(backup_dir: &Path, id: &str, out_dir: &Path) -> Result<()> {
+fn cmd_restore(backup_dir: &Path, id: &str, out_dir: &Path, threads: usize) -> Result<()> {
     let dest = backup_subdir(backup_dir, id);
     if !dest.is_dir() {
         return Err(format!("backup not found: {}", dest.display()));
     }
     let _fields = read_manifest(&dest)?;
-    let bytes = fs::read(dest.join(WAL_COPY_NAME)).map_err(|e| format!("read wal.bin: {e}"))?;
+    let stored = fs::read(dest.join(WAL_COPY_NAME)).map_err(|e| format!("read wal.bin: {e}"))?;
+    let compressed = stored.starts_with(COMPRESS_MAGIC);
+    let bytes = if compressed {
+        decompress_container(&stored, threads)?
+    } else {
+        stored
+    };
     fs::create_dir_all(out_dir).map_err(|e| format!("create out dir: {e}"))?;
     let out_path = out_dir.join(format!("{id}.wal"));
     fs::write(&out_path, &bytes).map_err(|e| format!("write restored wal: {e}"))?;
     println!(
-        "restore OK: id={} out={} size={}",
+        "restore OK: id={} out={} size={} compression={} threads={}",
         id,
         out_path.display(),
-        bytes.len()
+        bytes.len(),
+        if compressed { "lzss-block-v1" } else { "none" },
+        if compressed { threads } else { 1 }
     );
     Ok(())
 }
@@ -674,6 +765,586 @@ fn cmd_replay(
         applied.len(),
         bytes.len()
     );
+    Ok(())
+}
+
+// ---------- ULYS-362: LZSS block compression (pure std) ----------
+//
+// PDC1 container: [magic "PDC1"][version u8][block_size u32 LE][orig_size u64 LE]
+//                 [block_count u32 LE] then per block [mode u8][len u32 LE][bytes]
+// mode 0 = stored (incompressible block), mode 1 = LZSS token stream.
+// Blocks are independent so restore can decompress them in parallel threads.
+
+const COMPRESS_MAGIC: &[u8; 4] = b"PDC1";
+const COMPRESS_VERSION: u8 = 1;
+const COMPRESS_BLOCK_SIZE: usize = 64 * 1024;
+const LZSS_MIN_MATCH: usize = 3;
+const LZSS_MAX_MATCH: usize = 258; // 3..=258 encoded as (len - 3) in one byte
+const LZSS_WINDOW: usize = 65535; // back-reference offset fits u16
+
+fn lzss_hash3(data: &[u8], p: usize) -> usize {
+    let v = ((data[p] as u32) << 16) | ((data[p + 1] as u32) << 8) | (data[p + 2] as u32);
+    (v.wrapping_mul(2654435761) >> 16) as usize & 0xFFFF
+}
+
+/// Greedy LZSS with a 64K hash-chain window. Token stream: one flag byte per
+/// 8 tokens (bit set = literal byte, bit clear = match: offset u16 LE + (len-3) u8).
+fn lzss_compress(data: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(data.len() / 2 + 16);
+    if data.is_empty() {
+        return out;
+    }
+    let mut head = vec![usize::MAX; 1 << 16];
+    let mut prev = vec![usize::MAX; data.len()];
+    let mut flag_idx = 0usize;
+    let mut flags = 0u8;
+    let mut nbits = 0u32;
+    out.push(0); // placeholder for the first flag byte
+    let mut pos = 0usize;
+    while pos < data.len() {
+        if nbits == 8 {
+            out[flag_idx] = flags;
+            flag_idx = out.len();
+            out.push(0);
+            flags = 0;
+            nbits = 0;
+        }
+        let mut best_len = 0usize;
+        let mut best_off = 0usize;
+        if pos + 3 <= data.len() {
+            let max_len = (data.len() - pos).min(LZSS_MAX_MATCH);
+            let mut cand = head[lzss_hash3(data, pos)];
+            let mut chain = 0;
+            while cand != usize::MAX && chain < 64 {
+                if cand < pos && pos - cand <= LZSS_WINDOW {
+                    let mut l = 0usize;
+                    while l < max_len && data[cand + l] == data[pos + l] {
+                        l += 1;
+                    }
+                    if l > best_len {
+                        best_len = l;
+                        best_off = pos - cand;
+                        if l == max_len {
+                            break;
+                        }
+                    }
+                }
+                cand = prev[cand];
+                chain += 1;
+            }
+        }
+        if best_len >= LZSS_MIN_MATCH {
+            out.extend_from_slice(&(best_off as u16).to_le_bytes());
+            out.push((best_len - LZSS_MIN_MATCH) as u8);
+            for i in pos..pos + best_len {
+                if i + 3 <= data.len() {
+                    let h = lzss_hash3(data, i);
+                    prev[i] = head[h];
+                    head[h] = i;
+                }
+            }
+            pos += best_len;
+        } else {
+            flags |= 1 << nbits;
+            out.push(data[pos]);
+            if pos + 3 <= data.len() {
+                let h = lzss_hash3(data, pos);
+                prev[pos] = head[h];
+                head[h] = pos;
+            }
+            pos += 1;
+        }
+        nbits += 1;
+    }
+    out[flag_idx] = flags;
+    out
+}
+
+/// Fail-closed LZSS decoder: any truncation, invalid back-reference or output
+/// overrun is an error, never silent partial output.
+fn lzss_decompress(data: &[u8], expected: usize) -> Result<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::with_capacity(expected);
+    let mut i = 0usize;
+    while out.len() < expected {
+        if i >= data.len() {
+            return Err("lzss: truncated token stream (flag byte)".into());
+        }
+        let flags = data[i];
+        i += 1;
+        for bit in 0..8 {
+            if out.len() >= expected {
+                break;
+            }
+            if flags & (1u8 << bit) != 0 {
+                if i >= data.len() {
+                    return Err("lzss: truncated literal".into());
+                }
+                out.push(data[i]);
+                i += 1;
+            } else {
+                if i + 3 > data.len() {
+                    return Err("lzss: truncated match token".into());
+                }
+                let off = u16::from_le_bytes([data[i], data[i + 1]]) as usize;
+                let len = data[i + 2] as usize + LZSS_MIN_MATCH;
+                i += 3;
+                if off == 0 || off > out.len() {
+                    return Err(format!("lzss: invalid back-reference offset {off}"));
+                }
+                if out.len() + len > expected {
+                    return Err("lzss: output overrun".into());
+                }
+                let start = out.len() - off;
+                for k in 0..len {
+                    let b = out[start + k];
+                    out.push(b);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn compress_container(bytes: &[u8]) -> Vec<u8> {
+    let block_size = COMPRESS_BLOCK_SIZE;
+    let block_count = (bytes.len() + block_size - 1) / block_size;
+    let mut out = Vec::new();
+    out.extend_from_slice(COMPRESS_MAGIC);
+    out.push(COMPRESS_VERSION);
+    out.extend_from_slice(&(block_size as u32).to_le_bytes());
+    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(block_count as u32).to_le_bytes());
+    for chunk in bytes.chunks(block_size) {
+        let comp = lzss_compress(chunk);
+        if comp.len() + 5 < chunk.len() {
+            out.push(1);
+            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            out.extend_from_slice(&comp);
+        } else {
+            out.push(0);
+            out.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+    }
+    out
+}
+
+fn decompress_one_block(
+    data: &[u8],
+    mode: u8,
+    start: usize,
+    len: usize,
+    expected: usize,
+) -> Result<Vec<u8>> {
+    let raw = &data[start..start + len];
+    if mode == 0 {
+        if raw.len() != expected {
+            return Err(format!(
+                "compressed backup: stored block size mismatch (expected {expected}, got {})",
+                raw.len()
+            ));
+        }
+        Ok(raw.to_vec())
+    } else {
+        lzss_decompress(raw, expected)
+    }
+}
+
+/// Decompress a PDC1 container. Blocks are independent, so up to `threads`
+/// worker threads decompress disjoint block ranges in parallel (ULYS-362
+/// parallel restore). Fails closed on any corrupt block.
+fn decompress_container(data: &[u8], threads: usize) -> Result<Vec<u8>> {
+    if data.len() < 21 || &data[..4] != COMPRESS_MAGIC {
+        return Err("compressed backup: invalid PDC1 header".into());
+    }
+    if data[4] != COMPRESS_VERSION {
+        return Err(format!(
+            "compressed backup: unsupported version {}",
+            data[4]
+        ));
+    }
+    let block_size = u32::from_le_bytes(data[5..9].try_into().unwrap()) as usize;
+    let orig_size = u64::from_le_bytes(data[9..17].try_into().unwrap()) as usize;
+    let block_count = u32::from_le_bytes(data[17..21].try_into().unwrap()) as usize;
+    if block_size == 0 || block_size > 16 * 1024 * 1024 {
+        return Err("compressed backup: invalid block size".into());
+    }
+    let expected_blocks = if orig_size == 0 {
+        0
+    } else {
+        (orig_size + block_size - 1) / block_size
+    };
+    if block_count != expected_blocks {
+        return Err("compressed backup: block count mismatch".into());
+    }
+    let mut blocks: Vec<(u8, usize, usize)> = Vec::with_capacity(block_count);
+    let mut cursor = 21usize;
+    for b in 0..block_count {
+        if cursor + 5 > data.len() {
+            return Err(format!("compressed backup: truncated block header {b}"));
+        }
+        let mode = data[cursor];
+        let len = u32::from_le_bytes(data[cursor + 1..cursor + 5].try_into().unwrap()) as usize;
+        cursor += 5;
+        if mode > 1 {
+            return Err(format!("compressed backup: unknown block mode {mode}"));
+        }
+        if cursor + len > data.len() {
+            return Err(format!("compressed backup: truncated block body {b}"));
+        }
+        blocks.push((mode, cursor, len));
+        cursor += len;
+    }
+    let expected_len = |b: usize| -> usize {
+        if b + 1 < block_count {
+            block_size
+        } else {
+            orig_size - block_size * (block_count - 1)
+        }
+    };
+    let mut parts: Vec<Vec<u8>> = vec![Vec::new(); block_count];
+    let workers = threads.max(1).min(block_count.max(1));
+    if workers <= 1 || block_count <= 1 {
+        for (b, &(mode, start, len)) in blocks.iter().enumerate() {
+            parts[b] = decompress_one_block(data, mode, start, len, expected_len(b))?;
+        }
+    } else {
+        let chunk = (block_count + workers - 1) / workers;
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for t in 0..workers {
+                let start_b = t * chunk;
+                if start_b >= block_count {
+                    break;
+                }
+                let end_b = (start_b + chunk).min(block_count);
+                let blocks_slice = &blocks[start_b..end_b];
+                handles.push(scope.spawn(move || {
+                    let mut res: Vec<Result<Vec<u8>>> = Vec::with_capacity(end_b - start_b);
+                    for (j, &(mode, s, len)) in blocks_slice.iter().enumerate() {
+                        res.push(decompress_one_block(
+                            data,
+                            mode,
+                            s,
+                            len,
+                            expected_len(start_b + j),
+                        ));
+                    }
+                    res
+                }));
+            }
+            for (t, handle) in handles.into_iter().enumerate() {
+                let results = handle
+                    .join()
+                    .map_err(|_| "compressed backup: decompression thread panicked".to_string())?;
+                for (j, r) in results.into_iter().enumerate() {
+                    parts[t * chunk + j] = r?;
+                }
+            }
+            Ok::<(), String>(())
+        })?;
+    }
+    let mut out = Vec::with_capacity(orig_size);
+    for p in parts {
+        out.extend_from_slice(&p);
+    }
+    if out.len() != orig_size {
+        return Err("compressed backup: size mismatch after decompression".into());
+    }
+    Ok(out)
+}
+
+// ---------- ULYS-362: parallel verify-all ----------
+
+fn cmd_verify_all(backup_dir: &Path, threads: usize) -> Result<()> {
+    if !backup_dir.is_dir() {
+        return Err(format!("backup dir not found: {}", backup_dir.display()));
+    }
+    let mut ids: Vec<String> = Vec::new();
+    for entry in fs::read_dir(backup_dir).map_err(|e| format!("read backup dir: {e}"))? {
+        let entry = entry.map_err(|e| format!("read backup entry: {e}"))?;
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if !name.starts_with('.') {
+                    ids.push(name.to_string());
+                }
+            }
+        }
+    }
+    ids.sort();
+    if ids.is_empty() {
+        println!("verify-all: no backups");
+        return Ok(());
+    }
+    let workers = threads.max(1).min(ids.len());
+    let chunk = (ids.len() + workers - 1) / workers;
+    let errors: Vec<String> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for t in 0..workers {
+            let start = t * chunk;
+            if start >= ids.len() {
+                break;
+            }
+            let slice = &ids[start..(start + chunk).min(ids.len())];
+            handles.push(scope.spawn(move || {
+                let mut errs = Vec::new();
+                for id in slice {
+                    if let Err(e) = cmd_verify(backup_dir, id) {
+                        errs.push(format!("{id}: {e}"));
+                    }
+                }
+                errs
+            }));
+        }
+        let mut all = Vec::new();
+        for h in handles {
+            match h.join() {
+                Ok(errs) => all.extend(errs),
+                Err(_) => all.push("verify thread panicked".into()),
+            }
+        }
+        all
+    });
+    if errors.is_empty() {
+        println!("verify-all OK: backups={} threads={}", ids.len(), workers);
+        Ok(())
+    } else {
+        Err(format!(
+            "verify-all FAILED: {} of {} backups: {}",
+            errors.len(),
+            ids.len(),
+            errors.join("; ")
+        ))
+    }
+}
+
+// ---------- ULYS-362: retention policies ----------
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// Parse the `created_at` manifest value (YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ) to
+/// epoch seconds. Returns None on any malformed value (fail closed: such
+/// backups sort oldest and are pruned first only if a policy says so).
+fn parse_rfc3339_secs(s: &str) -> Option<u64> {
+    if s.len() < 20 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| -> Option<u64> { s.get(r)?.parse().ok() };
+    let y = num(0..4)? as i64;
+    let mo = num(5..7)? as u32;
+    let d = num(8..10)? as u32;
+    let hh = num(11..13)?;
+    let mi = num(14..16)?;
+    let ss = num(17..19)?;
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || hh > 23 || mi > 59 || ss > 59 {
+        return None;
+    }
+    let days = days_from_civil(y, mo, d);
+    if days < 0 {
+        return None;
+    }
+    Some(days as u64 * 86400 + hh * 3600 + mi * 60 + ss)
+}
+
+fn backup_created_secs(backup_dir: &Path, id: &str) -> Option<u64> {
+    let fields = read_manifest(&backup_dir.join(id)).ok()?;
+    parse_rfc3339_secs(fields.get("created_at")?)
+}
+
+/// Prune base backups by retention policies. Policies union: a backup kept by
+/// ANY policy survives. `.ship` streams are never touched. With no policy
+/// specified the command fails closed rather than deleting everything.
+fn cmd_retain(
+    backup_dir: &Path,
+    keep_last: Option<usize>,
+    keep_days: Option<u64>,
+    gfs: bool,
+    dry_run: bool,
+) -> Result<()> {
+    if keep_last.is_none() && keep_days.is_none() && !gfs {
+        return Err(
+            "retain: specify at least one policy (--keep-last N, --keep-days D, --gfs)".into(),
+        );
+    }
+    if !backup_dir.is_dir() {
+        return Err(format!("backup dir not found: {}", backup_dir.display()));
+    }
+    let mut backups: Vec<(String, u64)> = Vec::new();
+    for entry in fs::read_dir(backup_dir).map_err(|e| format!("read backup dir: {e}"))? {
+        let entry = entry.map_err(|e| format!("read backup entry: {e}"))?;
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.starts_with('.') {
+                    continue; // internal stream dir, never pruned
+                }
+                let created = backup_created_secs(backup_dir, &name).unwrap_or(0);
+                backups.push((name.to_string(), created));
+            }
+        }
+    }
+    // newest first; id tie-break keeps ordering deterministic
+    backups.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut keep: BTreeSet<String> = BTreeSet::new();
+    if let Some(n) = keep_last {
+        for (id, _) in backups.iter().take(n) {
+            keep.insert(id.clone());
+        }
+    }
+    if let Some(days) = keep_days {
+        let cutoff = now.saturating_sub(days.saturating_mul(86400));
+        for (id, t) in &backups {
+            if *t >= cutoff {
+                keep.insert(id.clone());
+            }
+        }
+    }
+    if gfs {
+        // Grandfather-father-son: newest per day (7d), per week (28d), per month (366d).
+        let mut seen_day: BTreeMap<i64, String> = BTreeMap::new();
+        let mut seen_week: BTreeMap<i64, String> = BTreeMap::new();
+        let mut seen_month: BTreeMap<(i64, u32), String> = BTreeMap::new();
+        for (id, t) in &backups {
+            let age = now.saturating_sub(*t);
+            let days = (*t / 86400) as i64;
+            if age <= 7 * 86400 {
+                seen_day.entry(days).or_insert_with(|| id.clone());
+            }
+            if age <= 28 * 86400 {
+                seen_week.entry(days / 7).or_insert_with(|| id.clone());
+            }
+            if age <= 366 * 86400 {
+                let (y, m, _) = civil_from_days(days);
+                seen_month.entry((y, m)).or_insert_with(|| id.clone());
+            }
+        }
+        for id in seen_day
+            .values()
+            .chain(seen_week.values())
+            .chain(seen_month.values())
+        {
+            keep.insert(id.clone());
+        }
+    }
+    let mut deleted = 0usize;
+    for (id, _) in &backups {
+        if keep.contains(id) {
+            continue;
+        }
+        if dry_run {
+            println!("retain dry-run: would delete {id}");
+        } else {
+            fs::remove_dir_all(backup_dir.join(id))
+                .map_err(|e| format!("retain delete {id}: {e}"))?;
+            println!("retain deleted: {id}");
+        }
+        deleted += 1;
+    }
+    println!(
+        "retain {}: total={} kept={} deleted={} keep_last={:?} keep_days={:?} gfs={}",
+        if dry_run { "dry-run" } else { "OK" },
+        backups.len(),
+        keep.len(),
+        deleted,
+        keep_last,
+        keep_days,
+        gfs
+    );
+    Ok(())
+}
+
+// ---------- ULYS-362: continuous scheduling + monitoring ----------
+
+/// WAL-G style continuous loop: ship WAL increments every cycle, take a base
+/// backup every `base_every` cycles, apply retention, and emit machine-readable
+/// per-cycle metrics. `cycles` bounds the loop (None = run until interrupted).
+#[allow(clippy::too_many_arguments)]
+fn cmd_watch(
+    wal_path: &Path,
+    backup_dir: &Path,
+    interval_secs: u64,
+    cycles: Option<u64>,
+    compress: bool,
+    base_every: u64,
+    keep_last: Option<usize>,
+    lag_alert_bytes: Option<usize>,
+) -> Result<()> {
+    if !wal_path.is_file() {
+        return Err(format!("source WAL not found: {}", wal_path.display()));
+    }
+    if cycles == Some(0) {
+        println!("watch finished: cycles=0");
+        return Ok(());
+    }
+    let id = stream_id(wal_path)?;
+    let mut cycle: u64 = 0;
+    loop {
+        cycle += 1;
+        let source_size = fs::metadata(wal_path)
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
+        let shipped_before = read_ship_state(&ship_stream_dir(backup_dir, &id));
+        let lag = source_size.saturating_sub(shipped_before);
+        let mut status = "ok";
+        let mut err_msg = String::new();
+        if let Err(e) = cmd_ship(wal_path, backup_dir) {
+            status = "error";
+            err_msg = e;
+        }
+        let mut base_created = false;
+        if status == "ok" && cycle % base_every.max(1) == 0 {
+            match cmd_create(wal_path, backup_dir, compress) {
+                Ok(()) => base_created = true,
+                Err(e) => {
+                    status = "error";
+                    err_msg = e;
+                }
+            }
+        }
+        if status == "ok" {
+            if let Some(k) = keep_last {
+                if let Err(e) = cmd_retain(backup_dir, Some(k), None, false, false) {
+                    status = "error";
+                    err_msg = e;
+                }
+            }
+        }
+        if let Some(threshold) = lag_alert_bytes {
+            if lag > threshold {
+                println!("watch lag_alert: stream={id} lag_bytes={lag} threshold={threshold}");
+            }
+        }
+        println!(
+            "watch cycle={cycle} status={status} lag_bytes={lag} base_created={base_created} interval_secs={interval_secs}"
+        );
+        if status == "error" {
+            eprintln!("watch cycle={cycle} error: {err_msg}");
+        }
+        if let Some(max) = cycles {
+            if cycle >= max {
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(interval_secs));
+    }
+    println!("watch finished: cycles={cycle}");
     Ok(())
 }
 
@@ -917,37 +1588,155 @@ fn cloud_delete(flags: &CloudFlags) -> Result<()> {
 
 // ---------- entry ----------
 
-fn run() -> Result<()> {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() < 2 {
-        return Err(usage().into());
+/// Removes `--name <value>` from the argument list and returns the value.
+fn take_value(args: &mut Vec<String>, name: &str) -> Option<String> {
+    if let Some(i) = args.iter().position(|a| a == name) {
+        if i + 1 < args.len() {
+            args.remove(i);
+            return Some(args.remove(i));
+        }
     }
-    match args[1].as_str() {
-        "create" if args.len() == 4 => cmd_create(Path::new(&args[2]), Path::new(&args[3])),
-        "list" if args.len() == 3 => cmd_list(Path::new(&args[2])),
-        "verify" if args.len() == 4 => cmd_verify(Path::new(&args[2]), &args[3]),
-        "restore" if args.len() == 5 => {
-            cmd_restore(Path::new(&args[2]), &args[3], Path::new(&args[4]))
+    None
+}
+
+/// Removes a boolean `--name` flag from the argument list.
+fn take_flag(args: &mut Vec<String>, name: &str) -> bool {
+    if let Some(i) = args.iter().position(|a| a == name) {
+        args.remove(i);
+        true
+    } else {
+        false
+    }
+}
+
+fn parse_usize(value: Option<String>, name: &str) -> Result<usize> {
+    value
+        .ok_or_else(|| format!("missing value for {name}"))?
+        .parse::<usize>()
+        .map_err(|_| format!("{name} must be a non-negative integer"))
+}
+
+fn default_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+}
+
+fn run() -> Result<()> {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        eprintln!("{}", usage());
+        std::process::exit(2);
+    }
+    let cmd = args.remove(0);
+    match cmd.as_str() {
+        "create" => {
+            let compress = take_flag(&mut args, "--compress");
+            if args.len() != 2 {
+                return Err("create expects <wal-path> <backup-dir> [--compress]".into());
+            }
+            cmd_create(Path::new(&args[0]), Path::new(&args[1]), compress)
         }
-        "delete" if args.len() == 4 => cmd_delete(Path::new(&args[2]), &args[3]),
-        "ship" if args.len() == 4 => cmd_ship(Path::new(&args[2]), Path::new(&args[3])),
-        "replay" if args.len() == 5 => {
-            cmd_replay(Path::new(&args[2]), &args[3], Path::new(&args[4]), None)
+        "list" if args.len() == 1 => cmd_list(Path::new(&args[0])),
+        "verify" if args.len() == 2 => cmd_verify(Path::new(&args[0]), &args[1]),
+        "verify-all" => {
+            let threads = match take_value(&mut args, "--threads") {
+                Some(v) => parse_usize(Some(v), "--threads")?.max(1),
+                None => default_threads(),
+            };
+            if args.len() != 1 {
+                return Err("verify-all expects <backup-dir> [--threads N]".into());
+            }
+            cmd_verify_all(Path::new(&args[0]), threads)
         }
-        "replay" if args.len() == 7 && args[5] == "--to-offset" => {
-            let offset = args[6]
-                .parse::<usize>()
-                .map_err(|e| format!("invalid --to-offset: {e}"))?;
+        "restore" => {
+            let threads = match take_value(&mut args, "--threads") {
+                Some(v) => parse_usize(Some(v), "--threads")?.max(1),
+                None => default_threads(),
+            };
+            if args.len() != 3 {
+                return Err(
+                    "restore expects <backup-dir> <backup-id> <out-dir> [--threads N]".into(),
+                );
+            }
+            cmd_restore(Path::new(&args[0]), &args[1], Path::new(&args[2]), threads)
+        }
+        "delete" if args.len() == 2 => cmd_delete(Path::new(&args[0]), &args[1]),
+        "retain" => {
+            let keep_last = match take_value(&mut args, "--keep-last") {
+                Some(v) => Some(parse_usize(Some(v), "--keep-last")?),
+                None => None,
+            };
+            let keep_days = match take_value(&mut args, "--keep-days") {
+                Some(v) => Some(parse_usize(Some(v), "--keep-days")? as u64),
+                None => None,
+            };
+            let gfs = take_flag(&mut args, "--gfs");
+            let dry_run = take_flag(&mut args, "--dry-run");
+            if args.len() != 1 {
+                return Err(
+                    "retain expects <backup-dir> [--keep-last N] [--keep-days D] [--gfs] [--dry-run]"
+                        .into(),
+                );
+            }
+            cmd_retain(Path::new(&args[0]), keep_last, keep_days, gfs, dry_run)
+        }
+        "ship" if args.len() == 2 => cmd_ship(Path::new(&args[0]), Path::new(&args[1])),
+        "replay" => {
+            let to_offset = match take_value(&mut args, "--to-offset") {
+                Some(v) => Some(parse_usize(Some(v), "--to-offset")?),
+                None => None,
+            };
+            if args.len() != 3 {
+                return Err(
+                    "replay expects <backup-dir> <stream-id> <out-dir> [--to-offset N]".into(),
+                );
+            }
             cmd_replay(
+                Path::new(&args[0]),
+                &args[1],
                 Path::new(&args[2]),
-                &args[3],
-                Path::new(&args[4]),
-                Some(offset),
+                to_offset,
             )
         }
-        "cloud" if args.len() >= 3 => {
-            let flags = parse_cloud_flags(&args[3..])?;
-            match args[2].as_str() {
+        "watch" => {
+            let interval =
+                parse_usize(take_value(&mut args, "--interval-secs"), "--interval-secs")? as u64;
+            let cycles = match take_value(&mut args, "--cycles") {
+                Some(v) => Some(parse_usize(Some(v), "--cycles")? as u64),
+                None => None,
+            };
+            let compress = take_flag(&mut args, "--compress");
+            let base_every = match take_value(&mut args, "--base-every") {
+                Some(v) => parse_usize(Some(v), "--base-every")?.max(1) as u64,
+                None => 10,
+            };
+            let keep_last = match take_value(&mut args, "--keep-last") {
+                Some(v) => Some(parse_usize(Some(v), "--keep-last")?),
+                None => None,
+            };
+            let lag_alert = match take_value(&mut args, "--lag-alert-bytes") {
+                Some(v) => Some(parse_usize(Some(v), "--lag-alert-bytes")?),
+                None => None,
+            };
+            if args.len() != 2 {
+                return Err("watch expects <wal-path> <backup-dir> --interval-secs N [...]".into());
+            }
+            cmd_watch(
+                Path::new(&args[0]),
+                Path::new(&args[1]),
+                interval,
+                cycles,
+                compress,
+                base_every,
+                keep_last,
+                lag_alert,
+            )
+        }
+        "cloud" if args.len() >= 2 => {
+            let sub = args.remove(0);
+            let flags = parse_cloud_flags(&args)?;
+            match sub.as_str() {
                 "create" => cloud_create(&flags),
                 "list" => cloud_list(&flags),
                 "get" => cloud_get(&flags),
@@ -955,7 +1744,14 @@ fn run() -> Result<()> {
                 other => Err(format!("unknown cloud subcommand: {other}")),
             }
         }
-        _ => Err(usage().into()),
+        "help" | "--help" | "-h" => {
+            eprintln!("{}", usage());
+            Ok(())
+        }
+        _ => {
+            eprintln!("{}", usage());
+            Err(format!("unknown or malformed command: {cmd}"))
+        }
     }
 }
 
@@ -1041,7 +1837,7 @@ mod tests {
         }
         let backup_dir = root.join("backups");
 
-        cmd_create(&wal, &backup_dir).unwrap();
+        cmd_create(&wal, &backup_dir, false).unwrap();
         let mut ids: Vec<String> = fs::read_dir(&backup_dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
@@ -1053,7 +1849,7 @@ mod tests {
         cmd_verify(&backup_dir, &id).unwrap();
 
         let out_dir = root.join("restored");
-        cmd_restore(&backup_dir, &id, &out_dir).unwrap();
+        cmd_restore(&backup_dir, &id, &out_dir, 1).unwrap();
         let restored = fs::read(out_dir.join(format!("{id}.wal"))).unwrap();
         assert_eq!(restored, b"PDB1fake-wal-content-for-backup-test");
 
@@ -1182,6 +1978,302 @@ mod tests {
         assert_eq!(s.len(), 30); // YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ
     }
 
+    // ---------- ULYS-362: compression ----------
+
+    fn wal_like_bytes(frames: usize) -> Vec<u8> {
+        let records: Vec<Vec<u8>> = (0..frames)
+            .map(|i| frame(1, "bench", &format!("key-{i:06}"), b"value-payload"))
+            .collect();
+        wal_with(&records)
+    }
+
+    #[test]
+    fn lzss_roundtrip_variants() {
+        // empty, tiny, highly repetitive, WAL-like, and pseudo-random (incompressible)
+        let random: Vec<u8> = (0..4096u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
+            .collect();
+        let cases: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            b"a".to_vec(),
+            b"ab".to_vec(),
+            vec![0u8; 100_000],
+            wal_like_bytes(2000),
+            random,
+        ];
+        for data in cases {
+            let comp = lzss_compress(&data);
+            let back = lzss_decompress(&comp, data.len()).unwrap();
+            assert_eq!(back, data, "roundtrip failed for len={}", data.len());
+        }
+        // repetitive data must actually shrink
+        let rep = vec![7u8; 100_000];
+        assert!(lzss_compress(&rep).len() < rep.len() / 10);
+    }
+
+    #[test]
+    fn lzss_multi_block_container_parallel_restore() {
+        // > 3 blocks of 64 KiB so parallel decompression has work to split
+        let data = wal_like_bytes(6000);
+        assert!(data.len() > 3 * COMPRESS_BLOCK_SIZE);
+        let container = compress_container(&data);
+        assert!(container.starts_with(COMPRESS_MAGIC));
+        assert!(
+            container.len() < data.len(),
+            "WAL-like data should compress"
+        );
+        let single = decompress_container(&container, 1).unwrap();
+        let parallel = decompress_container(&container, 4).unwrap();
+        assert_eq!(single, data);
+        assert_eq!(parallel, data);
+    }
+
+    #[test]
+    fn lzss_corrupt_stream_fails_closed() {
+        let data = wal_like_bytes(500);
+        let comp = lzss_compress(&data);
+        // truncation must error, never silently produce partial output
+        assert!(lzss_decompress(&comp[..comp.len() / 2], data.len()).is_err());
+        // container-level truncation is caught by block framing checks
+        let container = compress_container(&data);
+        assert!(decompress_container(&container[..container.len() - 3], 2).is_err());
+        // a corrupted compressed block must not silently roundtrip to the original
+        let mut bad = container.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 0xFF;
+        if let Ok(out) = decompress_container(&bad, 2) {
+            assert_ne!(out, data, "corruption must not silently roundtrip");
+        }
+    }
+
+    #[test]
+    fn compressed_backup_create_verify_restore_roundtrip() {
+        let root = tempdir();
+        let wal = root.join("kv.wal");
+        let data = wal_like_bytes(3000);
+        fs::write(&wal, &data).unwrap();
+        let backup_dir = root.join("backups");
+        cmd_create(&wal, &backup_dir, true).unwrap();
+
+        let mut ids: Vec<String> = fs::read_dir(&backup_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(ids.len(), 1);
+        let id = ids.pop().unwrap();
+        let fields = read_manifest(&backup_dir.join(&id)).unwrap();
+        assert_eq!(fields.get("compression").unwrap(), "lzss-block-v1");
+        let stored_size: usize = fields.get("stored_size").unwrap().parse().unwrap();
+        assert!(stored_size < data.len());
+
+        cmd_verify(&backup_dir, &id).unwrap();
+        let out_dir = root.join("out");
+        cmd_restore(&backup_dir, &id, &out_dir, 4).unwrap();
+        let restored = fs::read(out_dir.join(format!("{id}.wal"))).unwrap();
+        assert_eq!(restored, data);
+
+        // tamper with the stored container -> verify must fail closed
+        let wal_bin = backup_dir.join(&id).join(WAL_COPY_NAME);
+        let mut stored = fs::read(&wal_bin).unwrap();
+        let last = stored.len() - 1;
+        stored[last] ^= 0xFF;
+        fs::write(&wal_bin, &stored).unwrap();
+        assert!(cmd_verify(&backup_dir, &id).is_err());
+    }
+
+    #[test]
+    fn uncompressed_backups_still_verify_and_restore() {
+        // backward compatibility: plain base_backup_v1 unchanged
+        let root = tempdir();
+        let wal = root.join("kv.wal");
+        fs::write(&wal, wal_like_bytes(10)).unwrap();
+        let backup_dir = root.join("backups");
+        cmd_create(&wal, &backup_dir, false).unwrap();
+        let id = fs::read_dir(&backup_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .to_string();
+        let fields = read_manifest(&backup_dir.join(&id)).unwrap();
+        assert_eq!(fields.get("compression").unwrap(), "none");
+        cmd_verify(&backup_dir, &id).unwrap();
+        cmd_restore(&backup_dir, &id, &root.join("out"), 4).unwrap();
+    }
+
+    // ---------- ULYS-362: verify-all / retention / watch ----------
+
+    fn make_backup_at(backup_dir: &Path, id: &str, created_at: &str) {
+        let dest = backup_dir.join(id);
+        fs::create_dir_all(&dest).unwrap();
+        let bytes = wal_like_bytes(2);
+        fs::write(dest.join(WAL_COPY_NAME), &bytes).unwrap();
+        let mut fields = BTreeMap::new();
+        fields.insert("id".to_string(), id.to_string());
+        fields.insert("created_at".to_string(), created_at.to_string());
+        fields.insert("format".to_string(), BACKUP_FORMAT.to_string());
+        fields.insert("source_sha256".to_string(), hex_encode(&sha256_of(&bytes)));
+        fields.insert("source_size".to_string(), bytes.len().to_string());
+        write_manifest(&dest, &fields).unwrap();
+    }
+
+    fn listing(backup_dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(backup_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn verify_all_parallel_detects_tamper() {
+        let root = tempdir();
+        let backup_dir = root.join("backups");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for i in 0..5u64 {
+            make_backup_at(&backup_dir, &format!("bk{i}"), &rfc3339(now - i * 3600, 0));
+        }
+        cmd_verify_all(&backup_dir, 4).unwrap();
+        // tamper one backup's WAL copy
+        let victim = backup_dir.join("bk2").join(WAL_COPY_NAME);
+        fs::write(&victim, b"corrupted").unwrap();
+        let err = cmd_verify_all(&backup_dir, 4).unwrap_err();
+        assert!(err.contains("verify-all FAILED"), "err={err}");
+        assert!(err.contains("bk2"), "err={err}");
+    }
+
+    #[test]
+    fn retain_keep_last_and_dry_run() {
+        let root = tempdir();
+        let backup_dir = root.join("backups");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for i in 0..5u64 {
+            // bk0 oldest ... bk4 newest
+            make_backup_at(
+                &backup_dir,
+                &format!("bk{i}"),
+                &rfc3339(now - (5 - i) * 3600, 0),
+            );
+        }
+        // dry run deletes nothing
+        cmd_retain(&backup_dir, Some(2), None, false, true).unwrap();
+        assert_eq!(listing(&backup_dir).len(), 5);
+        // keep newest 2
+        cmd_retain(&backup_dir, Some(2), None, false, false).unwrap();
+        assert_eq!(
+            listing(&backup_dir),
+            vec!["bk3".to_string(), "bk4".to_string()]
+        );
+        // no policy -> fail closed
+        assert!(cmd_retain(&backup_dir, None, None, false, false).is_err());
+    }
+
+    #[test]
+    fn retain_keep_days_and_gfs_union() {
+        let root = tempdir();
+        let backup_dir = root.join("backups");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let day = 86400u64;
+        make_backup_at(&backup_dir, "recent", &rfc3339(now - 3600, 0));
+        make_backup_at(&backup_dir, "daily", &rfc3339(now - 3 * day, 0));
+        make_backup_at(&backup_dir, "weekly", &rfc3339(now - 15 * day, 0));
+        make_backup_at(&backup_dir, "monthly", &rfc3339(now - 60 * day, 0));
+        make_backup_at(&backup_dir, "ancient", &rfc3339(now - 400 * day, 0));
+        // GFS: recent/daily/weekly/monthly each anchor a day/week/month bucket;
+        // ancient (400d) falls outside every window and is pruned.
+        cmd_retain(&backup_dir, None, None, true, false).unwrap();
+        let remaining = listing(&backup_dir);
+        assert!(
+            !remaining.contains(&"ancient".to_string()),
+            "remaining={remaining:?}"
+        );
+        assert!(remaining.contains(&"recent".to_string()));
+        assert!(remaining.contains(&"monthly".to_string()));
+        // union: keep-last 1 + keep-days 7 keeps recent (newest) and daily (<7d)
+        make_backup_at(&backup_dir, "ancient2", &rfc3339(now - 400 * day, 0));
+        cmd_retain(&backup_dir, Some(1), Some(7), false, false).unwrap();
+        let remaining = listing(&backup_dir);
+        assert!(remaining.contains(&"recent".to_string()));
+        assert!(remaining.contains(&"daily".to_string()));
+        assert!(!remaining.contains(&"ancient2".to_string()));
+        assert!(!remaining.contains(&"weekly".to_string()));
+    }
+
+    #[test]
+    fn retain_never_touches_ship_streams() {
+        let root = tempdir();
+        let wal = root.join("kv.wal");
+        fs::write(&wal, wal_like_bytes(3)).unwrap();
+        let backup_dir = root.join("backups");
+        cmd_ship(&wal, &backup_dir).unwrap();
+        make_backup_at(&backup_dir, "old", &rfc3339(1_000_000_000, 0));
+        cmd_retain(&backup_dir, Some(0), None, false, false).unwrap();
+        assert!(
+            backup_dir.join(SHIP_DIR_NAME).is_dir(),
+            ".ship must survive retention"
+        );
+        let id = stream_id_of(&wal);
+        assert!(ship_stream_dir(&backup_dir, &id)
+            .join(SHIP_WAL_NAME)
+            .is_file());
+    }
+
+    #[test]
+    fn watch_cycles_ship_base_retain_and_metrics() {
+        let root = tempdir();
+        let wal = root.join("kv.wal");
+        fs::write(&wal, wal_like_bytes(2)).unwrap();
+        let backup_dir = root.join("backups");
+        // 3 cycles, base every cycle, compressed, keep only newest 1 base
+        cmd_watch(&wal, &backup_dir, 0, Some(3), true, 1, Some(1), Some(0)).unwrap();
+        let id = stream_id_of(&wal);
+        let stream_dir = ship_stream_dir(&backup_dir, &id);
+        let shipped = fs::read(stream_dir.join(SHIP_WAL_NAME)).unwrap();
+        assert_eq!(shipped, fs::read(&wal).unwrap());
+        // exactly one base backup survives retention
+        let bases: Vec<String> = listing(&backup_dir)
+            .into_iter()
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        assert_eq!(bases.len(), 1, "bases={bases:?}");
+        cmd_verify(&backup_dir, &bases[0]).unwrap();
+        // growth between runs is picked up by the next cycle
+        let mut more = fs::read(&wal).unwrap();
+        more.extend(frame(1, "bench", "late", b"v"));
+        fs::write(&wal, &more).unwrap();
+        cmd_watch(&wal, &backup_dir, 0, Some(1), true, 1, Some(1), None).unwrap();
+        let shipped = fs::read(stream_dir.join(SHIP_WAL_NAME)).unwrap();
+        assert_eq!(shipped, more);
+    }
+
+    #[test]
+    fn rfc3339_parse_matches_format() {
+        let secs = 1_734_593_400u64;
+        assert_eq!(parse_rfc3339_secs(&rfc3339(secs, 0)), Some(secs));
+        assert_eq!(
+            parse_rfc3339_secs("2026-12-19T10:30:00.000000000Z"),
+            Some(1_797_676_200)
+        );
+        assert_eq!(parse_rfc3339_secs("not-a-date"), None);
+        assert_eq!(parse_rfc3339_secs("2026-13-19T10:30:00Z"), None);
+        // days_from_civil is the inverse of civil_from_days
+        for z in [0i64, 719468, 20000, -1] {
+            let (y, m, d) = civil_from_days(z);
+            assert_eq!(days_from_civil(y, m, d), z);
+        }
+    }
     fn cloud_args(pairs: &[(&str, &str)]) -> Vec<String> {
         pairs
             .iter()
