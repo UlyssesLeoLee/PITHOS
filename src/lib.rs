@@ -7,6 +7,7 @@ pub mod features;
 pub mod health;
 pub mod kms;
 pub mod manifest;
+pub mod migration;
 pub mod model;
 pub mod object_store;
 pub mod pg_crypto;
@@ -19,6 +20,7 @@ pub mod wire;
 
 pub use error::{DbError, Result};
 pub use manifest::PluginManifest;
+pub use migration::{MigrationConfig, MigrationError, MigrationRunner};
 pub use model::{Command, DataModel, Descriptor, Engine, Response};
 pub use process::{AsyncProcessEngine, ProcessEngine};
 pub use registry::{GenerationRegistry, PluginManager};

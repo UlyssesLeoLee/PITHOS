@@ -1,0 +1,18 @@
+# PolyDB migration tool configuration.
+# Copy to `polydb-migrate.toml` and adjust for your environment.
+# Environment variables take precedence: POLYDB_MIGRATE_* (e.g. POLYDB_MIGRATE_DATABASE_URL).
+
+[migration]
+# Directory containing V{version}__{description}.sql / U{version}__{description}.sql files.
+migrations_dir = "migrations"
+# Default schema version table name.
+table_name = "polydb_migrations"
+# Wrap each migration in a transaction where supported (PostgreSQL).
+transactional_ddl = true
+# Parse and validate without executing SQL.
+dry_run = false
+
+[database]
+# Connection URL (postgres:// or mysql://). Required for real execution.
+# Can also be set via POLYDB_MIGRATE_DATABASE_URL.
+url = "postgres://postgres:postgres@localhost:5432/polydb?sslmode=disable"

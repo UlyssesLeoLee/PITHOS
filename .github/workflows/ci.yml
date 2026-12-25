@@ -25,3 +25,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --manifest-path adapters/turso-worker/Cargo.toml
+  polydb-migrate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --bin polydb-migrate
+      - run: ./target/debug/polydb-migrate validate
+      - run: ./target/debug/polydb-migrate status
