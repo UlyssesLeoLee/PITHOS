@@ -150,15 +150,7 @@ fn main() {
                     if lines.is_empty() {
                         println!("no migrations found");
                     } else {
-                        println!(
-                            "{:<8} {:<40} {:<14} {:<10} {:<8} {}",
-                            "VERSION",
-                            "DESCRIPTION",
-                            "CHECKSUM",
-                            "APPLIED",
-                            "SUCCESS",
-                            "APPLIED_AT"
-                        );
+                        println!("VERSION  DESCRIPTION                              CHECKSUM       APPLIED    SUCCESS  APPLIED_AT");
                         for line in &lines {
                             println!(
                                 "{:<8} {:<40} {:<14} {:<10} {:<8} {}",
