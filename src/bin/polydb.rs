@@ -1,9 +1,23 @@
 use polydb::{Command, DataModel, Engine, PluginManager, ProcessEngine, PluginManifest, Response, WalEngine};
+use polydb::cluster::{ClusterConfig, Node, NodeId};
+use polydb::rolling_upgrade::{RollingUpgrade, StepOutcome, Version};
 use std::sync::Arc;
 use std::time::Duration;
 
 fn usage() -> &'static str {
     "Usage:\n  polydb put <dir> <kv|document> <ns> <key> <text>\n  polydb get <dir> <kv|document> <ns> <key>\n  polydb delete <dir> <kv|document> <ns> <key>\n  polydb scan <dir> <kv|document> <ns> <prefix>\n  polydb demo <dir>\n  polydb process-demo <worker-executable> <dir>\n  polydb plugin-demo <manifest1> <manifest2>\n  polydb sql-exec <turso-worker-executable> <db-file> <SQL>\n  polydb sql-query <turso-worker-executable> <db-file> <SQL>"
+}
+
+fn parse_version(s: &str) -> Option<Version> {
+    let parts: Vec<&str> = s.split('.').collect();
+    if parts.len() == 3 {
+        let major = parts[0].parse().ok()?;
+        let minor = parts[1].parse().ok()?;
+        let patch = parts[2].parse().ok()?;
+        Some(Version { major, minor, patch })
+    } else {
+        None
+    }
 }
 
 fn run() -> polydb::Result<()> {
@@ -47,9 +61,61 @@ fn run() -> polydb::Result<()> {
         if args.len() != 4 { return Err(polydb::DbError::Invalid(usage().into())); }
         let path = format!("{}/external-kv.wal", args[3]);
         let manager = PluginManager::new();
-        manager.register("kv", Arc::new(ProcessEngine::spawn(&args[2], &["kv", &path], "process-kv", DataModel::KeyValue, &path)?))?;
+        let engine = Arc::new(ProcessEngine::spawn(&args[2], &["kv", &path], "process-kv", DataModel::KeyValue, &path)?);
+        manager.register("kv", engine)?;
         manager.execute("kv", Command::Put { namespace: "external".into(), key: "hello".into(), value: b"plugin".to_vec() })?;
         println!("{:?}", manager.execute("kv", Command::Get {namespace: "external".into(), key: "hello".into()})?);
+        return Ok(());
+    }
+    if args[1] == "rolling-upgrade-demo" {
+        let target: Version = if args.len() >= 4 {
+            parse_version(&args[3]).ok_or_else(|| polydb::DbError::Invalid("expected version like 1.1.0".into()))?
+        } else {
+            Version { major: 1, minor: 1, patch: 0 }
+        };
+        let config = ClusterConfig {
+            node_id: NodeId::new("n1"),
+            nodes: vec![
+                Node { id: NodeId::new("n1"), address: "127.0.0.1:1".into() },
+                Node { id: NodeId::new("n2"), address: "127.0.0.1:2".into() },
+                Node { id: NodeId::new("n3"), address: "127.0.0.1:3".into() },
+            ],
+            election_ticks: 5,
+            ..Default::default()
+        };
+        let upgrade = RollingUpgrade::new(config, target)?;
+        let plan = upgrade.plan()?;
+        println!("== Rolling Upgrade Demo: {} -> {} ==", Version::protocol(), plan.target);
+        println!("Quorum: majority of {} nodes = {}", plan.order.len(), upgrade.majority(plan.order.len()));
+        println!("Plan: upgrade {:?}", plan.order.iter().map(|n| n.as_str()).collect::<Vec<_>>());
+        let outcomes = upgrade.step_all()?;
+        for outcome in &outcomes {
+            match outcome {
+                StepOutcome::NodeComplete(id) => {
+                    println!("  [done] {} drained -> upgraded -> rejoined on {}", id, plan.target);
+                }
+                StepOutcome::Blocked { node, reason } => {
+                    println!("  [blocked] {}: {}", node, reason);
+                }
+            }
+            let status = upgrade.status();
+            println!(
+                "     status: {}/{} complete, {} pending{}",
+                status.complete,
+                status.total,
+                status.pending,
+                if let Some(ref inflight) = status.in_flight {
+                    format!(", in-flight: {}", inflight)
+                } else {
+                    String::new()
+                }
+            );
+        }
+        if upgrade.is_complete() {
+            println!("== Upgrade complete: all nodes on {} ==", plan.target);
+        } else {
+            println!("== Upgrade paused: quorum prevents further steps ==");
+        }
         return Ok(());
     }
     if args.len() < 4 { return Err(polydb::DbError::Invalid(usage().into())); }
