@@ -157,14 +157,14 @@ def startup_message(user: str, database: str, **extra: str) -> bytes:
 
 def password_message(password: str) -> bytes:
     """PasswordMessage (tag 'p')."""
-    payload = TAG_PASSWORD + _cstring(password)
-    return _int32(len(payload) + 4) + payload
+    payload = _cstring(password)
+    return TAG_PASSWORD + _int32(len(payload) + 4) + payload
 
 
 def query_message(sql: str) -> bytes:
     """Simple Query message (tag 'Q')."""
-    payload = TAG_QUERY + _cstring(sql)
-    return _int32(len(payload) + 4) + payload
+    payload = _cstring(sql)
+    return TAG_QUERY + _int32(len(payload) + 4) + payload
 
 
 def parse_message(
@@ -174,14 +174,12 @@ def parse_message(
 ) -> bytes:
     """Parse message (tag 'P')."""
     param_oids = param_oids or []
-    payload = TAG_PARSE
-    payload += _cstring(statement)
+    payload = _cstring(statement)
     payload += _cstring(sql)
     payload += _int16(len(param_oids))
     for oid in param_oids:
         payload += _int32(oid)
-    payload = _int32(len(payload) + 4) + payload
-    return payload
+    return TAG_PARSE + _int32(len(payload) + 4) + payload
 
 
 def bind_message(
@@ -193,8 +191,7 @@ def bind_message(
     """Bind message (tag 'B')."""
     params = params or []
     result_formats = result_formats or []
-    payload = TAG_BIND
-    payload += _cstring(portal)
+    payload = _cstring(portal)
     payload += _cstring(statement)
     # parameter format codes (all text)
     payload += _int16(0)
@@ -208,61 +205,54 @@ def bind_message(
             payload += p
     # result format codes (all text)
     payload += _int16(0)
-    return _int32(len(payload) + 4) + payload
+    return TAG_BIND + _int32(len(payload) + 4) + payload
 
 
 def describe_message(desc_type: str, name: str) -> bytes:
     """Describe message (tag 'D'). desc_type: 'S' (portal) or 'P' (statement)."""
-    payload = TAG_DESCRIBE
-    payload += desc_type.encode("ascii")
+    payload = desc_type.encode("ascii")
     payload += _cstring(name)
-    return _int32(len(payload) + 4) + payload
+    return TAG_DESCRIBE + _int32(len(payload) + 4) + payload
 
 
 def execute_message(portal: str, max_rows: int = 0) -> bytes:
     """Execute message (tag 'E')."""
-    payload = TAG_EXECUTE
-    payload += _cstring(portal)
+    payload = _cstring(portal)
     payload += _int32(max_rows)
-    return _int32(len(payload) + 4) + payload
+    return TAG_EXECUTE + _int32(len(payload) + 4) + payload
 
 
 def sync_message() -> bytes:
     """Sync message (tag 'S')."""
-    payload = TAG_SYNC
-    return _int32(len(payload) + 4) + payload
+    return TAG_SYNC + _int32(4)
 
 
 def close_message(close_type: str, name: str) -> bytes:
     """Close message (tag 'C'). close_type: 'S' (portal) or 'P' (statement)."""
-    payload = TAG_CLOSE
-    payload += close_type.encode("ascii")
+    payload = close_type.encode("ascii")
     payload += _cstring(name)
-    return _int32(len(payload) + 4) + payload
+    return TAG_CLOSE + _int32(len(payload) + 4) + payload
 
 
 def copy_data_message(data: bytes) -> bytes:
     """CopyData message (tag 'd')."""
-    payload = TAG_COPY_DATA + data
-    return _int32(len(payload) + 4) + payload
+    return TAG_COPY_DATA + _int32(len(data) + 4) + data
 
 
 def copy_done_message() -> bytes:
     """CopyDone message (tag 'c')."""
-    payload = TAG_COPY_DONE
-    return _int32(len(payload) + 4) + payload
+    return TAG_COPY_DONE + _int32(4)
 
 
 def copy_fail_message(message: str) -> bytes:
     """CopyFail message (tag 'f')."""
-    payload = TAG_COPY_FAIL + _cstring(message)
-    return _int32(len(payload) + 4) + payload
+    payload = _cstring(message)
+    return TAG_COPY_FAIL + _int32(len(payload) + 4) + payload
 
 
 def terminate_message() -> bytes:
     """Terminate message (tag 'X')."""
-    payload = TAG_TERMINATE
-    return _int32(len(payload) + 4) + payload
+    return TAG_TERMINATE + _int32(4)
 
 
 # ---------------------------------------------------------------------------
@@ -439,10 +429,28 @@ def read_message(buf: bytes, offset: int) -> Tuple[BackendMessage, int]:
     payload = buf[offset:end]
 
     if tag == TAG_AUTH_OK:
-        auth_type, _ = _read_int32(payload, 0)
-        if auth_type != AUTH_OK:
-            raise WireError(f"unsupported authentication type {auth_type}")
-        return AuthenticationOk(), end
+        auth_type, pos = _read_int32(payload, 0)
+        if auth_type == AUTH_OK:
+            return AuthenticationOk(), end
+        if auth_type == AUTH_CLEARTEXT_PASSWORD:
+            return AuthenticationCleartextPassword(), end
+        if auth_type == AUTH_MD5_PASSWORD:
+            if len(payload) - pos < 4:
+                raise WireError("truncated MD5 salt")
+            return AuthenticationMD5Password(salt=payload[pos : pos + 4]), end
+        if auth_type == AUTH_SASL:
+            mechanisms: List[str] = []
+            while pos < len(payload):
+                mech, pos = _read_cstring(payload, pos)
+                if mech == "":
+                    break
+                mechanisms.append(mech)
+            return AuthenticationSASL(mechanisms=mechanisms), end
+        if auth_type == AUTH_SASL_CONTINUE:
+            return AuthenticationSASLContinue(data=payload[pos:]), end
+        if auth_type == AUTH_SASL_FINAL:
+            return AuthenticationSASLFinal(data=payload[pos:]), end
+        raise WireError(f"unsupported authentication type {auth_type}")
 
     if tag in (TAG_ERROR_RESPONSE, TAG_NOTICE_RESPONSE):
         fields: Dict[str, str] = {}
@@ -556,9 +564,25 @@ def scram_client_first_message(username: str) -> Tuple[str, str, str]:
     nonce = base64.b64encode(os.urandom(18)).decode("ascii")
     # nonce may not contain commas; strip them just in case.
     nonce = nonce.replace(",", "")
-    client_first_message_bare = f"n={username},r={nonce}"
+    # RFC 5802 saslname escaping: '=' -> '=3D', ',' -> '=2C'.
+    saslname = username.replace("=", "=3D").replace(",", "=2C")
+    client_first_message_bare = f"n={saslname},r={nonce}"
     client_first_message_full = f"n,,{client_first_message_bare}"
     return client_first_message_bare, nonce, client_first_message_full
+
+
+def _scram_parse_server_first(server_first_message: str) -> Tuple[str, bytes, int]:
+    """Parse ``r=<nonce>,s=<salt-b64>,i=<iterations>``."""
+    parts: Dict[str, str] = {}
+    for part in server_first_message.split(","):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            parts[k] = v
+    return parts["r"], base64.b64decode(parts["s"]), int(parts["i"])
+
+
+def _scram_salted_password(password: str, salt: bytes, iterations: int) -> bytes:
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
 
 
 def scram_client_final_message(
@@ -568,20 +592,10 @@ def scram_client_final_message(
     password: str,
 ) -> str:
     """Build the SCRAM-SHA-256 client final message."""
-    # Parse server-first-message: r=<nonce>,s=<salt>,i=<iterations>
-    parts: Dict[str, str] = {}
-    for part in server_first_message.split(","):
-        if "=" in part:
-            k, v = part.split("=", 1)
-            parts[k] = v
-    nonce = parts["r"]
-    salt = base64.b64decode(parts["s"])
-    iterations = int(parts["i"])
-
-    # SaltedPassword = Hi(password, salt, iterations)
-    salted_password = hashlib.pbkdf2_hmac(
-        "sha256", password.encode("utf-8"), salt, iterations
-    )
+    nonce, salt, iterations = _scram_parse_server_first(server_first_message)
+    if not nonce.startswith(client_nonce):
+        raise WireError("SCRAM server nonce does not extend client nonce")
+    salted_password = _scram_salted_password(password, salt, iterations)
 
     # ClientKey = HMAC(SaltedPassword, "Client Key")
     client_key = hmac.new(salted_password, b"Client Key", hashlib.sha256).digest()
@@ -604,10 +618,47 @@ def scram_client_final_message(
     return client_final_bare + ",p=" + proof_b64
 
 
+def scram_server_final_signature(
+    client_first_message_bare: str,
+    server_first_message: str,
+    client_final_message_bare: str,
+    password: str,
+) -> str:
+    """Expected ``v=<b64>`` server-final value (for verifying the server)."""
+    _nonce, salt, iterations = _scram_parse_server_first(server_first_message)
+    salted_password = _scram_salted_password(password, salt, iterations)
+    server_key = hmac.new(salted_password, b"Server Key", hashlib.sha256).digest()
+    auth_message = (
+        client_first_message_bare
+        + ","
+        + server_first_message
+        + ","
+        + client_final_message_bare
+    )
+    server_signature = hmac.new(
+        server_key, auth_message.encode("utf-8"), hashlib.sha256
+    ).digest()
+    return "v=" + base64.b64encode(server_signature).decode("ascii")
+
+
+def sasl_initial_response(mechanism: str, data: bytes) -> bytes:
+    """SASLInitialResponse ('p'): mechanism cstring + int32 length + data."""
+    body = mechanism.encode("utf-8") + b"\x00" + _int32(len(data)) + data
+    return b"p" + _int32(len(body) + 4) + body
+
+
+def sasl_response(data: bytes) -> bytes:
+    """SASLResponse ('p'): raw mechanism data."""
+    return b"p" + _int32(len(data) + 4) + data
+
+
 def md5_password(password: str, salt: bytes, username: str) -> str:
-    """MD5 auth response: 'md5' + md5(md5(password+username)+salt).hexdigest()."""
+    """MD5 auth response: 'md5' + md5(md5(password+username)+salt).hexdigest().
+
+    The salt is concatenated as raw bytes (not text-decoded).
+    """
     inner = hashlib.md5((password + username).encode("utf-8")).hexdigest()
-    outer = hashlib.md5((inner + salt.decode("latin-1")).encode("utf-8")).hexdigest()
+    outer = hashlib.md5(inner.encode("utf-8") + salt).hexdigest()
     return "md5" + outer
 
 
@@ -630,6 +681,9 @@ __all__ = [
     "read_message",
     "scram_client_first_message",
     "scram_client_final_message",
+    "scram_server_final_signature",
+    "sasl_initial_response",
+    "sasl_response",
     "md5_password",
     "AUTH_OK",
     "AUTH_CLEARTEXT_PASSWORD",
