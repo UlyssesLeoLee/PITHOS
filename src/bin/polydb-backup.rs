@@ -439,10 +439,7 @@ fn cmd_list(backup_dir: &Path) -> Result<()> {
         println!("no backups");
         return Ok(());
     }
-    println!(
-        "{:<28} {:<28} {:<10} {}",
-        "id", "created_at", "size", "source"
-    );
+    println!("{:<28} {:<28} {:<10} source", "id", "created_at", "size");
     println!("{}", "-".repeat(90));
     for (id, path) in &backups {
         let fields = read_manifest(path).map_err(|e| format!("read manifest for {id}: {e}"))?;
@@ -513,7 +510,7 @@ fn cmd_verify(backup_dir: &Path, id: &str) -> Result<()> {
     };
     let sidecar_ok = sidecar
         .as_ref()
-        .map_or(false, |s| s.starts_with(&sidecar_prefix));
+        .is_some_and(|s| s.starts_with(&sidecar_prefix));
 
     println!(
         "verify OK: id={} sha256={} size={} sidecar={} compression={}",
@@ -836,10 +833,10 @@ fn lzss_compress(data: &[u8]) -> Vec<u8> {
         if best_len >= LZSS_MIN_MATCH {
             out.extend_from_slice(&(best_off as u16).to_le_bytes());
             out.push((best_len - LZSS_MIN_MATCH) as u8);
-            for i in pos..pos + best_len {
+            for (i, prev_slot) in prev.iter_mut().enumerate().take(pos + best_len).skip(pos) {
                 if i + 3 <= data.len() {
                     let h = lzss_hash3(data, i);
-                    prev[i] = head[h];
+                    *prev_slot = head[h];
                     head[h] = i;
                 }
             }
@@ -907,7 +904,7 @@ fn lzss_decompress(data: &[u8], expected: usize) -> Result<Vec<u8>> {
 
 fn compress_container(bytes: &[u8]) -> Vec<u8> {
     let block_size = COMPRESS_BLOCK_SIZE;
-    let block_count = (bytes.len() + block_size - 1) / block_size;
+    let block_count = bytes.len().div_ceil(block_size);
     let mut out = Vec::new();
     out.extend_from_slice(COMPRESS_MAGIC);
     out.push(COMPRESS_VERSION);
@@ -972,7 +969,7 @@ fn decompress_container(data: &[u8], threads: usize) -> Result<Vec<u8>> {
     let expected_blocks = if orig_size == 0 {
         0
     } else {
-        (orig_size + block_size - 1) / block_size
+        orig_size.div_ceil(block_size)
     };
     if block_count != expected_blocks {
         return Err("compressed backup: block count mismatch".into());
@@ -1009,7 +1006,7 @@ fn decompress_container(data: &[u8], threads: usize) -> Result<Vec<u8>> {
             parts[b] = decompress_one_block(data, mode, start, len, expected_len(b))?;
         }
     } else {
-        let chunk = (block_count + workers - 1) / workers;
+        let chunk = block_count.div_ceil(workers);
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for t in 0..workers {
@@ -1078,7 +1075,7 @@ fn cmd_verify_all(backup_dir: &Path, threads: usize) -> Result<()> {
         return Ok(());
     }
     let workers = threads.max(1).min(ids.len());
-    let chunk = (ids.len() + workers - 1) / workers;
+    let chunk = ids.len().div_ceil(workers);
     let errors: Vec<String> = std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for t in 0..workers {
@@ -1191,7 +1188,7 @@ fn cmd_retain(
                 if name.starts_with('.') {
                     continue; // internal stream dir, never pruned
                 }
-                let created = backup_created_secs(backup_dir, &name).unwrap_or(0);
+                let created = backup_created_secs(backup_dir, name).unwrap_or(0);
                 backups.push((name.to_string(), created));
             }
         }
@@ -1309,7 +1306,7 @@ fn cmd_watch(
             err_msg = e;
         }
         let mut base_created = false;
-        if status == "ok" && cycle % base_every.max(1) == 0 {
+        if status == "ok" && cycle.is_multiple_of(base_every.max(1)) {
             match cmd_create(wal_path, backup_dir, compress) {
                 Ok(()) => base_created = true,
                 Err(e) => {
@@ -1531,10 +1528,7 @@ fn cloud_list(flags: &CloudFlags) -> Result<()> {
         println!("no backups");
         return Ok(());
     }
-    println!(
-        "{:<28} {:<28} {:<10} {}",
-        "id", "created_at", "size", "source"
-    );
+    println!("id                           created_at                   size       source");
     println!("{}", "-".repeat(90));
     for (id, fields) in &entries {
         let created_at = fields.get("created_at").map(|s| s.as_str()).unwrap_or("-");

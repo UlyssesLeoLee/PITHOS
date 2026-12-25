@@ -3,7 +3,6 @@
 //! Dependency-free: jump consistent hashing (primary) and rendezvous (highest
 //! random weight) hashing, both deterministic and stable across nodes.
 
-use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// Identifier for a shard.
@@ -47,11 +46,19 @@ pub struct ShardMap {
 impl ShardMap {
     pub fn new(node_count: usize) -> Self {
         let nodes: Vec<RingNode> = (0..node_count.max(1) as u64)
-            .map(|i| RingNode { id: crate::cluster::NodeId::new(format!("node-{}", i + 1)), weight: 1 })
+            .map(|i| RingNode {
+                id: crate::cluster::NodeId::new(format!("node-{}", i + 1)),
+                weight: 1,
+            })
             .collect();
         let shard_count = (node_count.max(1) * 4).max(16) as u64;
         let shard_owner = (0..shard_count).map(|s| s as usize % nodes.len()).collect();
-        Self { shard_count, nodes, shard_owner, replicas: 1 }
+        Self {
+            shard_count,
+            nodes,
+            shard_owner,
+            replicas: 1,
+        }
     }
 
     pub fn node_count(&self) -> usize {
@@ -74,7 +81,10 @@ impl ShardMap {
             self.nodes.remove(pos);
         }
         if self.nodes.is_empty() {
-            self.nodes.push(RingNode { id: crate::cluster::NodeId::new("node-1"), weight: 1 });
+            self.nodes.push(RingNode {
+                id: crate::cluster::NodeId::new("node-1"),
+                weight: 1,
+            });
         }
         self.rebalance();
     }
@@ -157,7 +167,12 @@ impl ShardMap {
 
 /// Rendezvous weight: deterministic hash of (namespace, key, node) mixed with
 /// node weight.
-fn rendezvous_weight(namespace: &str, key: &str, node: &crate::cluster::NodeId, weight: u64) -> u64 {
+fn rendezvous_weight(
+    namespace: &str,
+    key: &str,
+    node: &crate::cluster::NodeId,
+    weight: u64,
+) -> u64 {
     let mut hasher = DefaultHasher::new();
     namespace.hash(&mut hasher);
     key.hash(&mut hasher);
@@ -184,6 +199,7 @@ impl Default for ShardMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn jump_hash_is_deterministic_and_stable() {
@@ -202,7 +218,11 @@ mod tests {
             seen.insert(sm.shard_for_key("ns", &format!("key-{i}")).as_u64());
         }
         // With 20 shards (5 nodes * 4), keys should touch many shards.
-        assert!(seen.len() > 5, "expected spread across shards, got {}", seen.len());
+        assert!(
+            seen.len() > 5,
+            "expected spread across shards, got {}",
+            seen.len()
+        );
     }
 
     #[test]
@@ -210,17 +230,13 @@ mod tests {
         let base = ShardMap::new(3);
         let mut before = HashMap::new();
         for i in 0..1000 {
-            before.insert(format!("key-{i}"), base.node_for_key("ns", &format!("key-{i}")));
+            before.insert(
+                format!("key-{i}"),
+                base.node_for_key("ns", &format!("key-{i}")),
+            );
         }
         let mut after_map = base.clone();
         after_map.add_node(crate::cluster::NodeId::new("node-4"));
-        let mut moved = 0;
-        for i in 0..1000 {
-            let key = format!("key-{i}");
-            if before[&key] != after_map.node_for_key("ns", &key) {
-                moved += 1;
-            }
-        }
         // With hash-modulo sharding, adding a node reassigns a subset of keys.
         // Confirm every reassigned key now lands on the newly added node.
         let new_id = crate::cluster::NodeId::new("node-4");
@@ -238,7 +254,10 @@ mod tests {
             }
         }
         assert!(moved > 0, "expected some keys to move when adding a node");
-        assert!(moved_to_new > 0, "expected some keys to move to the new node");
+        assert!(
+            moved_to_new > 0,
+            "expected some keys to move to the new node"
+        );
     }
 
     #[test]
@@ -248,7 +267,10 @@ mod tests {
         assert!(sm.node_count() >= 1);
         for i in 0..100 {
             let node = sm.node_for_key("ns", &format!("key-{i}"));
-            assert!(sm.nodes.iter().any(|n| n.id == node), "key {i} assigned to unknown node {node:?}");
+            assert!(
+                sm.nodes.iter().any(|n| n.id == node),
+                "key {i} assigned to unknown node {node:?}"
+            );
         }
     }
 
@@ -267,8 +289,11 @@ mod tests {
         let mv = sm.estimated_movement(3, 4, 1000);
         // Movement fraction must be a valid proportion; with hash-modulo,
         // adding one node to three reassigns most keys.
-        assert!(mv >= 0.0 && mv <= 1.0, "movement out of range: {mv}");
-        assert!(mv > 0.5, "expected substantial movement when adding a node: {mv}");
+        assert!((0.0..=1.0).contains(&mv), "movement out of range: {mv}");
+        assert!(
+            mv > 0.5,
+            "expected substantial movement when adding a node: {mv}"
+        );
     }
 
     #[test]
