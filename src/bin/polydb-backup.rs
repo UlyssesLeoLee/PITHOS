@@ -10,11 +10,18 @@
 //!   delete   — remove a completed backup
 //!   ship     — incrementally ship newly appended WAL bytes to a backup stream
 //!   replay   — PITR: replay a shipped stream up to a byte offset (LSN analog)
+//!   cloud    — create/list/get/delete base backups on an object store (ULYS-359)
 //!
 //! V1 (create/list/verify/restore/delete) is the skeleton for ULYS-357.
 //! `ship`/`replay` deliver ULYS-361: incremental WAL shipping and point-in-time
 //! recovery on the local filesystem. Cloud object-store (S3/GCS/Azure) is ULYS-359,
 //! KMS envelope encryption is ULYS-360; both can wrap this stream format later.
+//!
+//! V2-cloud (ULYS-359): `cloud create/list/get/delete` store base backups on the
+//! polydb::object_store abstraction with the same <id>/{wal.bin,manifest,sha256.txt}
+//! layout. Backends: fs (bucket = root dir) and memory (process-local, tests/demos)
+//! work offline; s3/gcs/azure fail closed until the cloud adapter + P2.5 credentials
+//! land (tracked as a follow-up under ULYS-357).
 //!
 //! WAL format (src/store.rs): frames of [MAGIC "PDB1"][len u32 LE][payload][crc32 u32 LE].
 //! `ship` copies only bytes appended since the last shipment (position tracked in a
@@ -33,6 +40,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use polydb::object_store::{CloudObjectStore, FsObjectStore, MemoryObjectStore, ObjectStore};
+
 const BACKUP_FORMAT: &str = "base_backup_v1";
 const STREAM_FORMAT: &str = "wal_ship_v1";
 const WAL_MAGIC: &[u8; 4] = b"PDB1";
@@ -46,7 +55,7 @@ const SHIP_STATE_NAME: &str = "state";
 type Result<T> = std::result::Result<T, String>;
 
 fn usage() -> &'static str {
-    "Usage:\n  polydb-backup create <wal-path> <backup-dir>\n  polydb-backup list <backup-dir>\n  polydb-backup verify <backup-dir> <backup-id>\n  polydb-backup restore <backup-dir> <backup-id> <out-dir>\n  polydb-backup delete <backup-dir> <backup-id>\n  polydb-backup ship <wal-path> <backup-dir>\n  polydb-backup replay <backup-dir> <stream-id> <out-dir> [--to-offset N]\n"
+    "Usage:\n  polydb-backup create <wal-path> <backup-dir>\n  polydb-backup list <backup-dir>\n  polydb-backup verify <backup-dir> <backup-id>\n  polydb-backup restore <backup-dir> <backup-id> <out-dir>\n  polydb-backup delete <backup-dir> <backup-id>\n  polydb-backup ship <wal-path> <backup-dir>\n  polydb-backup replay <backup-dir> <stream-id> <out-dir> [--to-offset N]\n  polydb-backup cloud create --storage <fs|memory|s3|gcs|azure> --bucket <name> --wal <path>\n  polydb-backup cloud list   --storage <fs|memory|s3|gcs|azure> --bucket <name>\n  polydb-backup cloud get    --storage <fs|memory|s3|gcs|azure> --bucket <name> --key <key> --out <path>\n  polydb-backup cloud delete --storage <fs|memory|s3|gcs|azure> --bucket <name> --key <key>\n\ncloud backends: fs treats --bucket as the root directory; memory is process-local\n(tests/demos only). s3/gcs/azure fail closed until the cloud adapter and P2.5\ncredentials are available.\n"
 }
 
 // ---------- SHA-256 (pure std, FIPS 180-4) ----------
@@ -235,7 +244,7 @@ fn backup_id() -> String {
 
 // ---------- manifest ----------
 
-fn write_manifest(dir: &Path, fields: &BTreeMap<String, String>) -> Result<()> {
+fn manifest_string(fields: &BTreeMap<String, String>) -> String {
     let mut content = String::new();
     for (k, v) in fields {
         content.push_str(k);
@@ -243,19 +252,32 @@ fn write_manifest(dir: &Path, fields: &BTreeMap<String, String>) -> Result<()> {
         content.push_str(v);
         content.push('\n');
     }
-    fs::write(dir.join(MANIFEST_NAME), content).map_err(|e| format!("write manifest: {e}"))
+    content
 }
 
-fn read_manifest(dir: &Path) -> Result<BTreeMap<String, String>> {
-    let content =
-        fs::read_to_string(dir.join(MANIFEST_NAME)).map_err(|e| format!("read manifest: {e}"))?;
+fn parse_manifest(content: &str) -> BTreeMap<String, String> {
     let mut fields = BTreeMap::new();
     for line in content.lines() {
         if let Some((k, v)) = line.split_once('=') {
             fields.insert(k.to_string(), v.to_string());
         }
     }
-    Ok(fields)
+    fields
+}
+
+fn checksum_string(digest_hex: &str) -> String {
+    format!("{digest_hex}  {WAL_COPY_NAME}\n")
+}
+
+fn write_manifest(dir: &Path, fields: &BTreeMap<String, String>) -> Result<()> {
+    fs::write(dir.join(MANIFEST_NAME), manifest_string(fields))
+        .map_err(|e| format!("write manifest: {e}"))
+}
+
+fn read_manifest(dir: &Path) -> Result<BTreeMap<String, String>> {
+    let content =
+        fs::read_to_string(dir.join(MANIFEST_NAME)).map_err(|e| format!("read manifest: {e}"))?;
+    Ok(parse_manifest(&content))
 }
 
 fn backup_subdir(backup_dir: &Path, id: &str) -> PathBuf {
@@ -271,7 +293,18 @@ fn wal_path_display(p: &Path) -> String {
 
 // ---------- commands ----------
 
-fn cmd_create(wal_path: &Path, backup_dir: &Path) -> Result<()> {
+struct BackupPayload {
+    id: String,
+    created_at: String,
+    bytes: Vec<u8>,
+    digest_hex: String,
+    fields: BTreeMap<String, String>,
+}
+
+/// Read + hash a source WAL and build the base-backup metadata. Shared by the
+/// local `create` and the object-store `cloud create` so both write the same
+/// manifest/checksum layout.
+fn build_backup_payload(wal_path: &Path) -> Result<BackupPayload> {
     if !wal_path.is_file() {
         return Err(format!("source WAL not found: {}", wal_path.display()));
     }
@@ -279,8 +312,7 @@ fn cmd_create(wal_path: &Path, backup_dir: &Path) -> Result<()> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|e| format!("read source WAL: {e}"))?;
-    let digest = sha256_of(&bytes);
-    let digest_hex = hex_encode(&digest);
+    let digest_hex = hex_encode(&sha256_of(&bytes));
 
     let magic = if bytes.len() >= 4 {
         String::from_utf8_lossy(&bytes[..4]).to_string()
@@ -293,14 +325,6 @@ fn cmd_create(wal_path: &Path, backup_dir: &Path) -> Result<()> {
     let id = backup_id();
     let created_at = rfc3339(now.as_secs(), now.subsec_nanos());
 
-    let dest = backup_subdir(backup_dir, &id);
-    fs::create_dir_all(&dest).map_err(|e| format!("create backup dir: {e}"))?;
-
-    fs::write(dest.join(WAL_COPY_NAME), &bytes).map_err(|e| format!("write wal.bin: {e}"))?;
-
-    let checksum = format!("{digest_hex}  {WAL_COPY_NAME}\n");
-    fs::write(dest.join(CHECKSUM_NAME), checksum).map_err(|e| format!("write checksums: {e}"))?;
-
     let mut fields = BTreeMap::new();
     fields.insert("id".into(), id.clone());
     fields.insert("created_at".into(), created_at.clone());
@@ -309,15 +333,30 @@ fn cmd_create(wal_path: &Path, backup_dir: &Path) -> Result<()> {
     fields.insert("source_sha256".into(), digest_hex.clone());
     fields.insert("source_size".into(), bytes.len().to_string());
     fields.insert("magic".into(), magic);
-    write_manifest(&dest, &fields)?;
-
-    println!(
-        "backup created: id={} created_at={} source={} size={} sha256={}",
+    Ok(BackupPayload {
         id,
         created_at,
+        bytes,
+        digest_hex,
+        fields,
+    })
+}
+
+fn cmd_create(wal_path: &Path, backup_dir: &Path) -> Result<()> {
+    let p = build_backup_payload(wal_path)?;
+    let dest = backup_subdir(backup_dir, &p.id);
+    fs::create_dir_all(&dest).map_err(|e| format!("create backup dir: {e}"))?;
+    fs::write(dest.join(WAL_COPY_NAME), &p.bytes).map_err(|e| format!("write wal.bin: {e}"))?;
+    fs::write(dest.join(CHECKSUM_NAME), checksum_string(&p.digest_hex))
+        .map_err(|e| format!("write checksums: {e}"))?;
+    write_manifest(&dest, &p.fields)?;
+    println!(
+        "backup created: id={} created_at={} source={} size={} sha256={}",
+        p.id,
+        p.created_at,
         wal_path.display(),
-        bytes.len(),
-        digest_hex
+        p.bytes.len(),
+        p.digest_hex
     );
     Ok(())
 }
@@ -447,12 +486,16 @@ fn stream_id(wal_path: &Path) -> Result<String> {
     let abs = if wal_path.is_absolute() {
         wal_path.to_path_buf()
     } else {
-        std::env::current_dir().map_err(|e| format!("current dir: {e}"))?.join(wal_path)
+        std::env::current_dir()
+            .map_err(|e| format!("current dir: {e}"))?
+            .join(wal_path)
     };
     let mut norm = PathBuf::new();
     for c in abs.components() {
         match c {
-            std::path::Component::ParentDir => { norm.pop(); }
+            std::path::Component::ParentDir => {
+                norm.pop();
+            }
             std::path::Component::CurDir => {}
             c => norm.push(c.as_os_str()),
         }
@@ -496,15 +539,11 @@ fn append_ship(wal_bytes: &[u8], stream_dir: &Path, offset: usize) -> Result<(us
         .append(true)
         .open(&wal_path)
         .map_err(|e| format!("open ship wal: {e}"))?;
-    eprintln!("BREAD append open");
     file.write_all(&wal_bytes[offset..])
         .map_err(|e| format!("append ship wal: {e}"))?;
-    eprintln!("BREAD append write_all");
     file.sync_all().map_err(|e| format!("sync ship wal: {e}"))?;
-    eprintln!("BREAD append sync_all");
     drop(file);
     let shipped = fs::read(&wal_path).map_err(|e| format!("read shipped wal: {e}"))?;
-    eprintln!("BREAD append read back {}", shipped.len());
     let digest = hex_encode(&sha256_of(&shipped));
     Ok((shipped.len(), digest))
 }
@@ -514,16 +553,12 @@ fn cmd_ship(wal_path: &Path, backup_dir: &Path) -> Result<()> {
         return Err(format!("source WAL not found: {}", wal_path.display()));
     }
     let mut file = File::open(wal_path).map_err(|e| format!("open source WAL: {e}"))?;
-    eprintln!("BREAD ship open");
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|e| format!("read source WAL: {e}"))?;
-    eprintln!("BREAD ship read {} bytes", bytes.len());
     let id = stream_id(wal_path)?;
-    eprintln!("BREAD ship id={id}");
     let stream_dir = ship_stream_dir(backup_dir, &id);
     let offset = read_ship_state(&stream_dir);
-    eprintln!("BREAD ship offset={offset}");
     if bytes.len() < offset {
         return Err(format!(
             "source WAL truncated since last shipment: source={} shipped_offset={}",
@@ -536,9 +571,7 @@ fn cmd_ship(wal_path: &Path, backup_dir: &Path) -> Result<()> {
         return Ok(());
     }
     let (total, digest) = append_ship(&bytes, &stream_dir, offset)?;
-    eprintln!("BREAD ship appended total={total}");
     write_ship_state(&stream_dir, total, &digest, wal_path)?;
-    eprintln!("BREAD ship state written");
     println!(
         "ship OK: stream={id} offset={offset}->{total} new_bytes={} sha256={digest}",
         total - offset
@@ -644,6 +677,244 @@ fn cmd_replay(
     Ok(())
 }
 
+// ---------- V2-cloud: object-store backends (ULYS-359) ----------
+
+/// Process-wide shared memory backend so separate `cloud` calls within one
+/// process (e.g. create then list in tests) see the same objects. Memory is
+/// ephemeral by design: it never persists across CLI invocations.
+struct SharedMemoryStore(&'static MemoryObjectStore);
+
+impl ObjectStore for SharedMemoryStore {
+    fn name(&self) -> &str {
+        "memory"
+    }
+    fn put(&self, key: &str, bytes: &[u8]) -> polydb::error::Result<()> {
+        self.0.put(key, bytes)
+    }
+    fn get(&self, key: &str) -> polydb::error::Result<Vec<u8>> {
+        self.0.get(key)
+    }
+    fn exists(&self, key: &str) -> polydb::error::Result<bool> {
+        self.0.exists(key)
+    }
+    fn delete(&self, key: &str) -> polydb::error::Result<()> {
+        self.0.delete(key)
+    }
+    fn list(&self, prefix: &str) -> polydb::error::Result<Vec<String>> {
+        self.0.list(prefix)
+    }
+}
+
+fn shared_memory_store() -> Box<dyn ObjectStore> {
+    static MEMORY: std::sync::OnceLock<MemoryObjectStore> = std::sync::OnceLock::new();
+    Box::new(SharedMemoryStore(
+        MEMORY.get_or_init(MemoryObjectStore::new),
+    ))
+}
+
+/// A bucket-scoped view over an ObjectStore. For `fs` the bucket is the root
+/// directory and keys pass through unchanged; for other backends the bucket
+/// name is a key prefix (`<bucket>/`).
+struct BucketStore {
+    store: Box<dyn ObjectStore>,
+    prefix: String,
+}
+
+impl BucketStore {
+    fn full_key(&self, key: &str) -> String {
+        format!("{}{}", self.prefix, key)
+    }
+    fn put(&self, key: &str, bytes: &[u8]) -> Result<()> {
+        self.store
+            .put(&self.full_key(key), bytes)
+            .map_err(|e| e.to_string())
+    }
+    fn get(&self, key: &str) -> Result<Vec<u8>> {
+        self.store
+            .get(&self.full_key(key))
+            .map_err(|e| e.to_string())
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        self.store
+            .delete(&self.full_key(key))
+            .map_err(|e| e.to_string())
+    }
+    /// Bucket-relative keys, sorted.
+    fn list(&self) -> Result<Vec<String>> {
+        let keys = self.store.list(&self.prefix).map_err(|e| e.to_string())?;
+        Ok(keys
+            .into_iter()
+            .map(|k| match k.strip_prefix(&self.prefix) {
+                Some(rest) => rest.to_string(),
+                None => k,
+            })
+            .collect())
+    }
+}
+
+fn bucket_store(storage: &str, bucket: &str) -> Result<BucketStore> {
+    if bucket.is_empty() {
+        return Err("bucket must not be empty".into());
+    }
+    let (store, prefix): (Box<dyn ObjectStore>, String) = match storage {
+        "fs" => (Box::new(FsObjectStore::new(bucket)), String::new()),
+        "memory" => (shared_memory_store(), format!("{bucket}/")),
+        "s3" | "gcs" | "azure" => (
+            Box::new(CloudObjectStore::new(storage)),
+            format!("{bucket}/"),
+        ),
+        other => {
+            return Err(format!(
+                "unknown storage provider: {other} (expected fs|memory|s3|gcs|azure)"
+            ))
+        }
+    };
+    Ok(BucketStore { store, prefix })
+}
+
+struct CloudFlags {
+    storage: String,
+    bucket: String,
+    wal: Option<String>,
+    key: Option<String>,
+    out: Option<String>,
+}
+
+fn parse_cloud_flags(args: &[String]) -> Result<CloudFlags> {
+    let mut storage = None;
+    let mut bucket = None;
+    let mut wal = None;
+    let mut key = None;
+    let mut out = None;
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let value = args.get(i + 1).cloned();
+        match (flag, value) {
+            ("--storage", Some(v)) => storage = Some(v),
+            ("--bucket", Some(v)) => bucket = Some(v),
+            ("--wal", Some(v)) => wal = Some(v),
+            ("--key", Some(v)) => key = Some(v),
+            ("--out", Some(v)) => out = Some(v),
+            (f, Some(_)) => return Err(format!("unknown cloud flag: {f}")),
+            (f, None) => return Err(format!("cloud flag {f} requires a value")),
+        }
+        i += 2;
+    }
+    Ok(CloudFlags {
+        storage: storage.ok_or("cloud requires --storage <fs|memory|s3|gcs|azure>")?,
+        bucket: bucket.ok_or("cloud requires --bucket <name>")?,
+        wal,
+        key,
+        out,
+    })
+}
+
+fn cloud_create(flags: &CloudFlags) -> Result<()> {
+    let wal = flags
+        .wal
+        .as_ref()
+        .ok_or("cloud create requires --wal <path>")?;
+    let store = bucket_store(&flags.storage, &flags.bucket)?;
+    let p = build_backup_payload(Path::new(wal))?;
+    store.put(&format!("{}/{WAL_COPY_NAME}", p.id), &p.bytes)?;
+    store.put(
+        &format!("{}/{MANIFEST_NAME}", p.id),
+        manifest_string(&p.fields).as_bytes(),
+    )?;
+    store.put(
+        &format!("{}/{CHECKSUM_NAME}", p.id),
+        checksum_string(&p.digest_hex).as_bytes(),
+    )?;
+    println!(
+        "cloud backup created: storage={} bucket={} id={} created_at={} size={} sha256={}",
+        flags.storage,
+        flags.bucket,
+        p.id,
+        p.created_at,
+        p.bytes.len(),
+        p.digest_hex
+    );
+    Ok(())
+}
+
+/// Backup id -> manifest fields, discovered from `<id>/manifest` objects.
+fn cloud_backup_entries(store: &BucketStore) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+    let mut entries = BTreeMap::new();
+    for key in store.list()? {
+        if let Some((id, rest)) = key.split_once('/') {
+            if rest == MANIFEST_NAME {
+                let bytes = store.get(&key)?;
+                let content = String::from_utf8_lossy(&bytes);
+                entries.insert(id.to_string(), parse_manifest(&content));
+            }
+        }
+    }
+    Ok(entries)
+}
+
+fn cloud_list(flags: &CloudFlags) -> Result<()> {
+    let store = bucket_store(&flags.storage, &flags.bucket)?;
+    let entries = cloud_backup_entries(&store)?;
+    if entries.is_empty() {
+        println!("no backups");
+        return Ok(());
+    }
+    println!(
+        "{:<28} {:<28} {:<10} {}",
+        "id", "created_at", "size", "source"
+    );
+    println!("{}", "-".repeat(90));
+    for (id, fields) in &entries {
+        let created_at = fields.get("created_at").map(|s| s.as_str()).unwrap_or("-");
+        let size = fields.get("source_size").map(|s| s.as_str()).unwrap_or("-");
+        let source = fields.get("source").map(|s| s.as_str()).unwrap_or("-");
+        println!("{:<28} {:<28} {:<10} {}", id, created_at, size, source);
+    }
+    Ok(())
+}
+
+fn cloud_get(flags: &CloudFlags) -> Result<()> {
+    let key = flags
+        .key
+        .as_ref()
+        .ok_or("cloud get requires --key <object-key>")?;
+    let out = flags
+        .out
+        .as_ref()
+        .ok_or("cloud get requires --out <path>")?;
+    let store = bucket_store(&flags.storage, &flags.bucket)?;
+    let bytes = store.get(key)?;
+    let out_path = Path::new(out);
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create out dir: {e}"))?;
+    }
+    fs::write(out_path, &bytes).map_err(|e| format!("write object: {e}"))?;
+    println!(
+        "cloud get OK: storage={} bucket={} key={} out={} size={}",
+        flags.storage,
+        flags.bucket,
+        key,
+        out_path.display(),
+        bytes.len()
+    );
+    Ok(())
+}
+
+fn cloud_delete(flags: &CloudFlags) -> Result<()> {
+    let key = flags
+        .key
+        .as_ref()
+        .ok_or("cloud delete requires --key <object-key>")?;
+    let store = bucket_store(&flags.storage, &flags.bucket)?;
+    store.delete(key)?;
+    println!(
+        "cloud delete OK: storage={} bucket={} key={}",
+        flags.storage, flags.bucket, key
+    );
+    Ok(())
+}
+
 // ---------- entry ----------
 
 fn run() -> Result<()> {
@@ -673,6 +944,16 @@ fn run() -> Result<()> {
                 Path::new(&args[4]),
                 Some(offset),
             )
+        }
+        "cloud" if args.len() >= 3 => {
+            let flags = parse_cloud_flags(&args[3..])?;
+            match args[2].as_str() {
+                "create" => cloud_create(&flags),
+                "list" => cloud_list(&flags),
+                "get" => cloud_get(&flags),
+                "delete" => cloud_delete(&flags),
+                other => Err(format!("unknown cloud subcommand: {other}")),
+            }
         }
         _ => Err(usage().into()),
     }
@@ -718,7 +999,8 @@ mod tests {
     fn tempdir() -> PathBuf {
         static NEXT_DIR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("polydb-backup-test-{}-{}", std::process::id(), n));
+        let dir =
+            std::env::temp_dir().join(format!("polydb-backup-test-{}-{}", std::process::id(), n));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -760,7 +1042,6 @@ mod tests {
         let backup_dir = root.join("backups");
 
         cmd_create(&wal, &backup_dir).unwrap();
-        eprintln!("BREAD test1 after create");
         let mut ids: Vec<String> = fs::read_dir(&backup_dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
@@ -793,7 +1074,6 @@ mod tests {
         let backup_dir = root.join("backups");
         let part1 = wal_with(&[frame(1, "ns", "k1", b"v1")]);
         fs::write(&wal, &part1).unwrap();
-    eprintln!("BREAD wal written");
         cmd_ship(&wal, &backup_dir).unwrap();
 
         let id = stream_id_of(&wal);
@@ -820,7 +1100,6 @@ mod tests {
         let backup_dir = root.join("backups");
         let part1 = wal_with(&[frame(1, "ns", "k1", b"v1")]);
         fs::write(&wal, &part1).unwrap();
-    eprintln!("BREAD wal written");
         cmd_ship(&wal, &backup_dir).unwrap();
         cmd_ship(&wal, &backup_dir).unwrap(); // second shipment: nothing new
         let id = stream_id_of(&wal);
@@ -836,7 +1115,6 @@ mod tests {
         let backup_dir = root.join("backups");
         let part1 = wal_with(&[frame(1, "ns", "k1", b"v1")]);
         fs::write(&wal, &part1).unwrap();
-    eprintln!("BREAD wal written");
         cmd_ship(&wal, &backup_dir).unwrap();
         fs::write(&wal, b"PDB1short").unwrap();
         assert!(cmd_ship(&wal, &backup_dir).is_err());
@@ -902,5 +1180,208 @@ mod tests {
         let s = rfc3339(1734593400, 123456789);
         assert!(s.ends_with("Z"));
         assert_eq!(s.len(), 30); // YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ
+    }
+
+    fn cloud_args(pairs: &[(&str, &str)]) -> Vec<String> {
+        pairs
+            .iter()
+            .flat_map(|(k, v)| [k.to_string(), v.to_string()])
+            .collect()
+    }
+
+    #[test]
+    fn cloud_fs_create_list_get_delete_roundtrip() {
+        let root = tempdir();
+        let wal = root.join("kv.wal");
+        let content = b"PDB1cloud-fs-wal-bytes";
+        fs::write(&wal, content).unwrap();
+        let bucket = root.join("cloudroot");
+        let bucket_str = bucket.to_str().unwrap();
+
+        cloud_create(
+            &parse_cloud_flags(&cloud_args(&[
+                ("--storage", "fs"),
+                ("--bucket", bucket_str),
+                ("--wal", wal.to_str().unwrap()),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let store = bucket_store("fs", bucket_str).unwrap();
+        let entries = cloud_backup_entries(&store).unwrap();
+        assert_eq!(entries.len(), 1);
+        let (id, fields) = entries.iter().next().unwrap();
+        assert_eq!(
+            fields.get("source_size").unwrap(),
+            &content.len().to_string()
+        );
+        assert!(fields.get("created_at").unwrap().ends_with('Z'));
+        assert_eq!(
+            fields.get("source_sha256").unwrap(),
+            &hex_encode(&sha256_of(content))
+        );
+
+        cloud_list(
+            &parse_cloud_flags(&cloud_args(&[
+                ("--storage", "fs"),
+                ("--bucket", bucket_str),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let out = root.join("out").join("downloaded.wal");
+        let key = format!("{id}/{WAL_COPY_NAME}");
+        cloud_get(
+            &parse_cloud_flags(&cloud_args(&[
+                ("--storage", "fs"),
+                ("--bucket", bucket_str),
+                ("--key", key.as_str()),
+                ("--out", out.to_str().unwrap()),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&out).unwrap(), content);
+
+        for name in [WAL_COPY_NAME, MANIFEST_NAME, CHECKSUM_NAME] {
+            let key = format!("{id}/{name}");
+            cloud_delete(
+                &parse_cloud_flags(&cloud_args(&[
+                    ("--storage", "fs"),
+                    ("--bucket", bucket_str),
+                    ("--key", key.as_str()),
+                ]))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        assert!(cloud_backup_entries(&store).unwrap().is_empty());
+        assert!(store.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cloud_memory_create_list_get_delete_roundtrip() {
+        let root = tempdir();
+        let wal = root.join("kv.wal");
+        let content = b"PDB1cloud-memory-wal-bytes";
+        fs::write(&wal, content).unwrap();
+        let bucket = "cloud-memory-roundtrip-bucket";
+
+        cloud_create(
+            &parse_cloud_flags(&cloud_args(&[
+                ("--storage", "memory"),
+                ("--bucket", bucket),
+                ("--wal", wal.to_str().unwrap()),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // A second call in the same process sees the same shared memory store.
+        let store = bucket_store("memory", bucket).unwrap();
+        let entries = cloud_backup_entries(&store).unwrap();
+        assert_eq!(entries.len(), 1);
+        let id = entries.keys().next().unwrap().clone();
+
+        cloud_list(
+            &parse_cloud_flags(&cloud_args(&[
+                ("--storage", "memory"),
+                ("--bucket", bucket),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let out = root.join("downloaded.wal");
+        let key = format!("{id}/{WAL_COPY_NAME}");
+        cloud_get(
+            &parse_cloud_flags(&cloud_args(&[
+                ("--storage", "memory"),
+                ("--bucket", bucket),
+                ("--key", key.as_str()),
+                ("--out", out.to_str().unwrap()),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&out).unwrap(), content);
+
+        // Bucket isolation within the shared store.
+        let other = bucket_store("memory", "cloud-memory-other-bucket").unwrap();
+        assert!(other.list().unwrap().is_empty());
+
+        for name in [WAL_COPY_NAME, MANIFEST_NAME, CHECKSUM_NAME] {
+            let key = format!("{id}/{name}");
+            cloud_delete(
+                &parse_cloud_flags(&cloud_args(&[
+                    ("--storage", "memory"),
+                    ("--bucket", bucket),
+                    ("--key", key.as_str()),
+                ]))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        assert!(cloud_backup_entries(&store).unwrap().is_empty());
+        assert!(store.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cloud_real_providers_fail_closed() {
+        let root = tempdir();
+        let wal = root.join("kv.wal");
+        fs::write(&wal, b"PDB1x").unwrap();
+        for provider in ["s3", "gcs", "azure"] {
+            let store = bucket_store(provider, "my-bucket").unwrap();
+            assert!(
+                store.put("k", b"v").is_err(),
+                "{provider} put must fail closed"
+            );
+            assert!(store.get("k").is_err(), "{provider} get must fail closed");
+            assert!(store.list().is_err(), "{provider} list must fail closed");
+            assert!(
+                store.delete("k").is_err(),
+                "{provider} delete must fail closed"
+            );
+            let err = cloud_create(
+                &parse_cloud_flags(&cloud_args(&[
+                    ("--storage", provider),
+                    ("--bucket", "my-bucket"),
+                    ("--wal", wal.to_str().unwrap()),
+                ]))
+                .unwrap(),
+            )
+            .unwrap_err();
+            assert!(err.contains("Unsupported"), "{provider}: {err}");
+        }
+    }
+
+    #[test]
+    fn cloud_flag_validation() {
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| x.to_string()).collect() };
+        assert!(parse_cloud_flags(&s(&["--bucket", "b"])).is_err()); // missing --storage
+        assert!(parse_cloud_flags(&s(&["--storage", "fs"])).is_err()); // missing --bucket
+        assert!(parse_cloud_flags(&s(&["--storage"])).is_err()); // flag without value
+        assert!(
+            parse_cloud_flags(&s(&["--storage", "fs", "--bucket", "b", "--bogus", "x"])).is_err()
+        );
+        assert!(bucket_store("ftp", "b").is_err()); // unknown provider
+        assert!(bucket_store("fs", "").is_err()); // empty bucket
+        let f = parse_cloud_flags(&s(&["--storage", "fs", "--bucket", "b"])).unwrap();
+        assert!(cloud_create(&f).is_err()); // missing --wal
+        assert!(cloud_get(&f).is_err()); // missing --key/--out
+        assert!(cloud_delete(&f).is_err()); // missing --key
+        let f = parse_cloud_flags(&s(&[
+            "--storage",
+            "fs",
+            "--bucket",
+            "b",
+            "--wal",
+            "/nonexistent/kv.wal",
+        ]))
+        .unwrap();
+        assert!(cloud_create(&f).is_err()); // missing source WAL
     }
 }

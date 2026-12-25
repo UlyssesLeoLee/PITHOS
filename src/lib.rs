@@ -3,8 +3,9 @@
 pub mod cluster;
 pub mod error;
 pub mod kms;
-pub mod model;
 pub mod manifest;
+pub mod model;
+pub mod object_store;
 pub mod pg_crypto;
 pub mod pg_gateway;
 pub mod process;
