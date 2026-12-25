@@ -31,6 +31,7 @@ from .protocol import (
     AuthenticationOk,
     AuthenticationSASL,
     AuthenticationSASLContinue,
+    AuthenticationSASLFinal,
     BackendKeyData,
     BindComplete,
     CloseComplete,
@@ -56,8 +57,11 @@ from .protocol import (
     password_message,
     query_message,
     read_message,
+    sasl_initial_response,
+    sasl_response,
     scram_client_final_message,
     scram_client_first_message,
+    scram_server_final_signature,
     ssl_request,
     startup_message,
     sync_message,
@@ -145,10 +149,8 @@ class ClientConnection:
                 f"unknown sslmode {self.sslmode!r} (disable/prefer/require)"
             )
 
-        # Startup.
+        # Startup + authentication (single standard PG v3 exchange).
         self._startup()
-        # Authentication.
-        self._authenticate()
 
     def _try_ssl(self) -> None:
         assert self._sock is not None and self._file is not None
@@ -172,12 +174,16 @@ class ClientConnection:
             )
 
     def _startup(self) -> None:
+        """Startup + authentication in one standard PG v3 exchange.
+
+        The server drives the flow: authentication messages arrive before
+        ReadyForQuery, so they must be handled inline (not in a second pass).
+        """
         assert self._sock is not None
         msg = startup_message(
             self.user or "postgres", self.database or "postgres"
         )
         self._sock.sendall(msg)
-        # Consume startup responses until ReadyForQuery or error.
         while True:
             message, _ = self._read_message()
             if isinstance(message, ReadyForQuery):
@@ -187,74 +193,90 @@ class ClientConnection:
                 raise errors.OperationalError(
                     f"startup failed: {message.message} ({message.severity})"
                 )
-            if isinstance(message, BackendKeyData):
-                self._backend_pid = message.pid
-                self._backend_key = message.key
-            if isinstance(message, ParameterStatus):
-                self._params[message.name] = message.value
-            # Other startup messages (ParameterDescription, etc.) ignored.
-
-    def _authenticate(self) -> None:
-        assert self._sock is not None
-        while True:
-            message, _ = self._read_message()
             if isinstance(message, AuthenticationOk):
-                # BackendKeyData may follow; consume until ReadyForQuery.
-                while True:
-                    m2, _ = self._read_message()
-                    if isinstance(m2, ReadyForQuery):
-                        self._transaction_status = m2.transaction_status
-                        return
-                    if isinstance(m2, BackendKeyData):
-                        self._backend_pid = m2.pid
-                        self._backend_key = m2.key
-                    if isinstance(m2, ErrorResponse):
-                        raise errors.OperationalError(
-                            f"auth failed: {m2.message} ({m2.severity})"
-                        )
-            elif isinstance(message, AuthenticationCleartextPassword):
+                continue
+            if isinstance(message, AuthenticationCleartextPassword):
                 if self.password is None:
                     raise errors.OperationalError(
                         "server requested cleartext password but no password provided"
                     )
-                assert self._sock is not None
                 self._sock.sendall(password_message(self.password))
-            elif isinstance(message, AuthenticationMD5Password):
+                continue
+            if isinstance(message, AuthenticationMD5Password):
                 if self.password is None:
                     raise errors.OperationalError(
                         "server requested md5 password but no password provided"
                     )
                 assert isinstance(message.salt, bytes) and len(message.salt) == 4
-                assert self._sock is not None
-                resp = md5_password(self.password or "", message.salt, self.user or "postgres")
+                resp = md5_password(self.password, message.salt, self.user or "postgres")
                 self._sock.sendall(password_message(resp))
-            elif isinstance(message, AuthenticationSASL):
+                continue
+            if isinstance(message, AuthenticationSASL):
                 self._sasl_authenticate(message.mechanisms)
-            else:
-                raise errors.OperationalError(
-                    f"unexpected authentication message {type(message).__name__}"
-                )
+                continue
+            if isinstance(message, BackendKeyData):
+                self._backend_pid = message.pid
+                self._backend_key = message.key
+                continue
+            if isinstance(message, ParameterStatus):
+                self._params[message.name] = message.value
+                continue
+            # Other startup-phase messages (notices etc.) are ignored.
 
     def _sasl_authenticate(self, mechanisms: List[str]) -> None:
+        """Complete SCRAM-SHA-256 (RFC 5802 / RFC 7677) against the server.
+
+        Sends SASLInitialResponse, answers SASLContinue with the client
+        proof, and verifies the server-final signature before returning.
+        AuthenticationOk / ReadyForQuery are consumed by the startup loop.
+        """
+        assert self._sock is not None
         if "SCRAM-SHA-256" not in mechanisms:
             raise errors.OperationalError(
                 f"no supported SASL mechanism (offered: {mechanisms})"
             )
-        assert self._sock is not None
-        # Request SCRAM-SHA-256.
+        if self.password is None:
+            raise errors.OperationalError(
+                "server requested SCRAM auth but no password provided"
+            )
+        bare, client_nonce, first = scram_client_first_message(
+            self.user or "postgres"
+        )
         self._sock.sendall(
-            b"p" + b"\x00"  # placeholder: real SASLInitialResponse uses 'p' tag? No.
+            sasl_initial_response("SCRAM-SHA-256", first.encode("utf-8"))
         )
-        # NOTE: SASLInitialResponse is not a standard 'p' password message.
-        # The wire protocol for SASL uses a special message. For simplicity
-        # and to avoid half-implementing, we treat SASL as unsupported here
-        # unless the server offers cleartext/md5. This keeps us honest:
-        # we do not fake SASL auth we cannot complete.
-        raise errors.OperationalError(
-            "SCRAM-SHA-256 SASL authentication is parsed but not yet "
-            "implemented in the client (needs SASLInitialResponse framing). "
-            "Use trust/md5/cleartext auth or implement SASL framing."
-        )
+        server_first: Optional[str] = None
+        client_final_bare: Optional[str] = None
+        while True:
+            message, _ = self._read_message()
+            if isinstance(message, ErrorResponse):
+                raise errors.OperationalError(
+                    f"SASL authentication failed: {message.message} ({message.severity})"
+                )
+            if isinstance(message, AuthenticationSASLContinue):
+                server_first = message.data.decode("utf-8")
+                final = scram_client_final_message(
+                    bare, server_first, client_nonce, self.password
+                )
+                client_final_bare = final.rsplit(",p=", 1)[0]
+                self._sock.sendall(sasl_response(final.encode("utf-8")))
+                continue
+            if isinstance(message, AuthenticationSASLFinal):
+                if server_first is None or client_final_bare is None:
+                    raise errors.OperationalError(
+                        "SASLFinal received before SASLContinue"
+                    )
+                expected = scram_server_final_signature(
+                    bare, server_first, client_final_bare, self.password
+                )
+                if message.data.decode("utf-8").strip() != expected:
+                    raise errors.OperationalError(
+                        "SCRAM server signature verification failed"
+                    )
+                return
+            raise errors.OperationalError(
+                f"unexpected message during SASL exchange: {type(message).__name__}"
+            )
 
     # ------------------------------------------------------------------
     # Query execution
