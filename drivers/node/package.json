@@ -1,0 +1,58 @@
+{
+  "name": "@polydb/client",
+  "version": "1.0.0",
+  "description": "PolyDB Node.js driver - node-postgres compatible API",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist/**/*"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "prepare": "npm run build",
+    "test": "jest",
+    "test:watch": "jest --watch",
+    "lint": "eslint src/**/*.ts",
+    "prepublishOnly": "npm run build && npm test"
+  },
+  "keywords": [
+    "polydb",
+    "postgres",
+    "postgresql",
+    "database",
+    "driver",
+    "pg",
+    "node-postgres"
+  ],
+  "author": "PolyDB Team <team@polydb.io>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/polydb/polydb-node.git"
+  },
+  "bugs": {
+    "url": "https://github.com/polydb/polydb-node/issues"
+  },
+  "homepage": "https://github.com/polydb/polydb-node#readme",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "pg": "^8.11.5",
+    "pg-cloudflare": "^1.1.1"
+  },
+  "devDependencies": {
+    "@types/jest": "^29.5.12",
+    "@types/node": "^20.12.7",
+    "@types/pg": "^8.11.6",
+    "jest": "^29.7.0",
+    "ts-jest": "^29.1.2",
+    "typescript": "^5.4.5",
+    "eslint": "^8.57.0",
+    "@typescript-eslint/eslint-plugin": "^7.7.0",
+    "@typescript-eslint/parser": "^7.7.0"
+  },
+  "peerDependencies": {
+    "pg": "^8.11.0"
+  }
+}
