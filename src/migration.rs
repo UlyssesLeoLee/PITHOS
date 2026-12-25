@@ -405,8 +405,8 @@ impl MigrationRunner {
 
         let up_sql = "-- Write your up migration SQL here\n\nCREATE TABLE IF NOT EXISTS example (id INTEGER PRIMARY KEY);"
             .to_string();
-        let down_sql = "-- Write your down migration SQL here\n\nDROP TABLE IF EXISTS example;"
-            .to_string();
+        let down_sql =
+            "-- Write your down migration SQL here\n\nDROP TABLE IF EXISTS example;".to_string();
 
         let up_checksum = checksum_sql(&up_sql);
         let down_checksum = checksum_sql(&down_sql);
