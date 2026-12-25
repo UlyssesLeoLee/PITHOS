@@ -28,8 +28,9 @@
 //! V2-cloud (ULYS-359): `cloud create/list/get/delete` store base backups on the
 //! polydb::object_store abstraction with the same <id>/{wal.bin,manifest,sha256.txt}
 //! layout (uncompressed). Backends: fs (bucket = root dir) and memory (process-local,
-//! tests/demos) work offline; s3/gcs/azure fail closed until the cloud adapter +
-//! P2.5 credentials land (tracked as a follow-up under ULYS-357).
+//! tests/demos) work offline; s3 = S3/MinIO over http with SigV4 (polydb::s3,
+//! --endpoint or POLYDB_S3_ENDPOINT + AWS_* env credentials); gcs/azure fail closed
+//! until their auth schemes + P2.5 credentials land (follow-up under ULYS-357).
 //! Compression applies to base backups; shipped streams stay raw so that
 //! frame-level PITR (`replay --to-offset`) keeps working on the stream bytes.
 //!
@@ -51,6 +52,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use polydb::object_store::{CloudObjectStore, FsObjectStore, MemoryObjectStore, ObjectStore};
+use polydb::s3::S3ObjectStore;
 
 const BACKUP_FORMAT: &str = "base_backup_v1";
 const STREAM_FORMAT: &str = "wal_ship_v1";
@@ -65,7 +67,7 @@ const SHIP_STATE_NAME: &str = "state";
 type Result<T> = std::result::Result<T, String>;
 
 fn usage() -> &'static str {
-    "Usage:\n  polydb-backup create <wal-path> <backup-dir> [--compress]\n  polydb-backup list <backup-dir>\n  polydb-backup verify <backup-dir> <backup-id>\n  polydb-backup verify-all <backup-dir> [--threads N]\n  polydb-backup restore <backup-dir> <backup-id> <out-dir> [--threads N]\n  polydb-backup delete <backup-dir> <backup-id>\n  polydb-backup retain <backup-dir> [--keep-last N] [--keep-days D] [--gfs] [--dry-run]\n  polydb-backup ship <wal-path> <backup-dir>\n  polydb-backup replay <backup-dir> <stream-id> <out-dir> [--to-offset N]\n  polydb-backup watch <wal-path> <backup-dir> --interval-secs N [--cycles M] [--compress] [--base-every C] [--keep-last K] [--lag-alert-bytes B]\n  polydb-backup cloud create --storage <fs|memory|s3|gcs|azure> --bucket <name> --wal <path>\n  polydb-backup cloud list   --storage <fs|memory|s3|gcs|azure> --bucket <name>\n  polydb-backup cloud get    --storage <fs|memory|s3|gcs|azure> --bucket <name> --key <key> --out <path>\n  polydb-backup cloud delete --storage <fs|memory|s3|gcs|azure> --bucket <name> --key <key>\n"
+    "Usage:\n  polydb-backup create <wal-path> <backup-dir> [--compress]\n  polydb-backup list <backup-dir>\n  polydb-backup verify <backup-dir> <backup-id>\n  polydb-backup verify-all <backup-dir> [--threads N]\n  polydb-backup restore <backup-dir> <backup-id> <out-dir> [--threads N]\n  polydb-backup delete <backup-dir> <backup-id>\n  polydb-backup retain <backup-dir> [--keep-last N] [--keep-days D] [--gfs] [--dry-run]\n  polydb-backup ship <wal-path> <backup-dir>\n  polydb-backup replay <backup-dir> <stream-id> <out-dir> [--to-offset N]\n  polydb-backup watch <wal-path> <backup-dir> --interval-secs N [--cycles M] [--compress] [--base-every C] [--keep-last K] [--lag-alert-bytes B]\n  polydb-backup cloud create --storage <fs|memory|s3|gcs|azure> --bucket <name> --wal <path>\n  polydb-backup cloud list   --storage <fs|memory|s3|gcs|azure> --bucket <name>\n  polydb-backup cloud get    --storage <fs|memory|s3|gcs|azure> --bucket <name> --key <key> --out <path>\n  polydb-backup cloud delete --storage <fs|memory|s3|gcs|azure> --bucket <name> --key <key>\n  cloud s3: [--endpoint http://host:port] (or POLYDB_S3_ENDPOINT) + AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY env [POLYDB_S3_REGION]\n"
 }
 
 // ---------- SHA-256 (pure std, FIPS 180-4) ----------
@@ -1420,14 +1422,21 @@ impl BucketStore {
     }
 }
 
-fn bucket_store(storage: &str, bucket: &str) -> Result<BucketStore> {
+/// s3 takes the bucket in its URL (endpoint from `--endpoint` or
+/// POLYDB_S3_ENDPOINT, credentials from env); gcs/azure remain fail-closed
+/// stubs pending their auth schemes (ULYS-357 follow-up).
+fn bucket_store(storage: &str, bucket: &str, endpoint: Option<&str>) -> Result<BucketStore> {
     if bucket.is_empty() {
         return Err("bucket must not be empty".into());
     }
     let (store, prefix): (Box<dyn ObjectStore>, String) = match storage {
         "fs" => (Box::new(FsObjectStore::new(bucket)), String::new()),
         "memory" => (shared_memory_store(), format!("{bucket}/")),
-        "s3" | "gcs" | "azure" => (
+        "s3" => (
+            Box::new(S3ObjectStore::from_env(bucket, endpoint).map_err(|e| e.to_string())?),
+            String::new(),
+        ),
+        "gcs" | "azure" => (
             Box::new(CloudObjectStore::new(storage)),
             format!("{bucket}/"),
         ),
@@ -1446,6 +1455,8 @@ struct CloudFlags {
     wal: Option<String>,
     key: Option<String>,
     out: Option<String>,
+    /// S3 endpoint (http://host:port); overrides POLYDB_S3_ENDPOINT.
+    endpoint: Option<String>,
 }
 
 fn parse_cloud_flags(args: &[String]) -> Result<CloudFlags> {
@@ -1454,6 +1465,7 @@ fn parse_cloud_flags(args: &[String]) -> Result<CloudFlags> {
     let mut wal = None;
     let mut key = None;
     let mut out = None;
+    let mut endpoint = None;
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
@@ -1464,6 +1476,7 @@ fn parse_cloud_flags(args: &[String]) -> Result<CloudFlags> {
             ("--wal", Some(v)) => wal = Some(v),
             ("--key", Some(v)) => key = Some(v),
             ("--out", Some(v)) => out = Some(v),
+            ("--endpoint", Some(v)) => endpoint = Some(v),
             (f, Some(_)) => return Err(format!("unknown cloud flag: {f}")),
             (f, None) => return Err(format!("cloud flag {f} requires a value")),
         }
@@ -1475,6 +1488,7 @@ fn parse_cloud_flags(args: &[String]) -> Result<CloudFlags> {
         wal,
         key,
         out,
+        endpoint,
     })
 }
 
@@ -1483,7 +1497,7 @@ fn cloud_create(flags: &CloudFlags) -> Result<()> {
         .wal
         .as_ref()
         .ok_or("cloud create requires --wal <path>")?;
-    let store = bucket_store(&flags.storage, &flags.bucket)?;
+    let store = bucket_store(&flags.storage, &flags.bucket, flags.endpoint.as_deref())?;
     let p = build_backup_payload(Path::new(wal))?;
     store.put(&format!("{}/{WAL_COPY_NAME}", p.id), &p.bytes)?;
     store.put(
@@ -1522,7 +1536,7 @@ fn cloud_backup_entries(store: &BucketStore) -> Result<BTreeMap<String, BTreeMap
 }
 
 fn cloud_list(flags: &CloudFlags) -> Result<()> {
-    let store = bucket_store(&flags.storage, &flags.bucket)?;
+    let store = bucket_store(&flags.storage, &flags.bucket, flags.endpoint.as_deref())?;
     let entries = cloud_backup_entries(&store)?;
     if entries.is_empty() {
         println!("no backups");
@@ -1548,7 +1562,7 @@ fn cloud_get(flags: &CloudFlags) -> Result<()> {
         .out
         .as_ref()
         .ok_or("cloud get requires --out <path>")?;
-    let store = bucket_store(&flags.storage, &flags.bucket)?;
+    let store = bucket_store(&flags.storage, &flags.bucket, flags.endpoint.as_deref())?;
     let bytes = store.get(key)?;
     let out_path = Path::new(out);
     if let Some(parent) = out_path.parent() {
@@ -1571,7 +1585,7 @@ fn cloud_delete(flags: &CloudFlags) -> Result<()> {
         .key
         .as_ref()
         .ok_or("cloud delete requires --key <object-key>")?;
-    let store = bucket_store(&flags.storage, &flags.bucket)?;
+    let store = bucket_store(&flags.storage, &flags.bucket, flags.endpoint.as_deref())?;
     store.delete(key)?;
     println!(
         "cloud delete OK: storage={} bucket={} key={}",
@@ -2294,7 +2308,7 @@ mod tests {
         )
         .unwrap();
 
-        let store = bucket_store("fs", bucket_str).unwrap();
+        let store = bucket_store("fs", bucket_str, None).unwrap();
         let entries = cloud_backup_entries(&store).unwrap();
         assert_eq!(entries.len(), 1);
         let (id, fields) = entries.iter().next().unwrap();
@@ -2366,7 +2380,7 @@ mod tests {
         .unwrap();
 
         // A second call in the same process sees the same shared memory store.
-        let store = bucket_store("memory", bucket).unwrap();
+        let store = bucket_store("memory", bucket, None).unwrap();
         let entries = cloud_backup_entries(&store).unwrap();
         assert_eq!(entries.len(), 1);
         let id = entries.keys().next().unwrap().clone();
@@ -2395,7 +2409,7 @@ mod tests {
         assert_eq!(fs::read(&out).unwrap(), content);
 
         // Bucket isolation within the shared store.
-        let other = bucket_store("memory", "cloud-memory-other-bucket").unwrap();
+        let other = bucket_store("memory", "cloud-memory-other-bucket", None).unwrap();
         assert!(other.list().unwrap().is_empty());
 
         for name in [WAL_COPY_NAME, MANIFEST_NAME, CHECKSUM_NAME] {
@@ -2419,8 +2433,13 @@ mod tests {
         let root = tempdir();
         let wal = root.join("kv.wal");
         fs::write(&wal, b"PDB1x").unwrap();
-        for provider in ["s3", "gcs", "azure"] {
-            let store = bucket_store(provider, "my-bucket").unwrap();
+        // s3 without --endpoint / POLYDB_S3_ENDPOINT fails closed at construction.
+        let s3_err = bucket_store("s3", "my-bucket", None)
+            .err()
+            .expect("s3 must fail closed without an endpoint");
+        assert!(s3_err.contains("Unsupported"), "s3: {s3_err}");
+        for provider in ["gcs", "azure"] {
+            let store = bucket_store(provider, "my-bucket", None).unwrap();
             assert!(
                 store.put("k", b"v").is_err(),
                 "{provider} put must fail closed"
@@ -2442,6 +2461,16 @@ mod tests {
             .unwrap_err();
             assert!(err.contains("Unsupported"), "{provider}: {err}");
         }
+        let err = cloud_create(
+            &parse_cloud_flags(&cloud_args(&[
+                ("--storage", "s3"),
+                ("--bucket", "my-bucket"),
+                ("--wal", wal.to_str().unwrap()),
+            ]))
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert!(err.contains("Unsupported"), "s3 create: {err}");
     }
 
     #[test]
@@ -2453,8 +2482,8 @@ mod tests {
         assert!(
             parse_cloud_flags(&s(&["--storage", "fs", "--bucket", "b", "--bogus", "x"])).is_err()
         );
-        assert!(bucket_store("ftp", "b").is_err()); // unknown provider
-        assert!(bucket_store("fs", "").is_err()); // empty bucket
+        assert!(bucket_store("ftp", "b", None).is_err()); // unknown provider
+        assert!(bucket_store("fs", "", None).is_err()); // empty bucket
         let f = parse_cloud_flags(&s(&["--storage", "fs", "--bucket", "b"])).unwrap();
         assert!(cloud_create(&f).is_err()); // missing --wal
         assert!(cloud_get(&f).is_err()); // missing --key/--out

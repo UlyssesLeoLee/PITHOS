@@ -15,6 +15,7 @@ pub mod pg_gateway;
 pub mod process;
 pub mod registry;
 pub mod rolling_upgrade;
+pub mod s3;
 pub mod store;
 pub mod wire;
 

@@ -10,7 +10,8 @@
 //!
 //!   FsObjectStore        — local directory backend (dev, offline, tests)
 //!   MemoryObjectStore    — in-memory backend (tests, offline)
-//!   CloudObjectStore     — placeholder for S3/GCS/Azure (unsupported until deps)
+//!   CloudObjectStore     — fail-closed placeholder for GCS/Azure (auth schemes pending)
+//! S3/MinIO is implemented in `polydb::s3` (pure-std HTTP + SigV4).
 //!
 //! Object layout: `<prefix>/<key>` stored as a single file under the root.
 //! No multipart, no versioning, no lifecycle — those are v2 concerns.
@@ -232,9 +233,10 @@ impl ObjectStore for MemoryObjectStore {
     }
 }
 
-/// Placeholder for a real cloud backend (S3 / GCS / Azure Blob / MinIO).
-/// Returns `Unsupported` until an HTTP client + signature + XML dependencies
-/// are added to the project (codebase is currently dependency-free).
+/// Fail-closed placeholder for GCS / Azure Blob. S3 and S3-compatible
+/// services (MinIO) are implemented in `polydb::s3` with a pure-std HTTP
+/// client + SigV4; GCS/Azure need different auth schemes (OAuth / shared-key)
+/// and stay `Unsupported` until those land (follow-up under ULYS-357).
 #[derive(Debug, Clone)]
 pub struct CloudObjectStore {
     _provider: String,
