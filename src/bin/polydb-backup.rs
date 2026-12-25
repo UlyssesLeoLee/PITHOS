@@ -368,10 +368,7 @@ fn cmd_list(backup_dir: &Path) -> Result<()> {
         println!("no backups");
         return Ok(());
     }
-    println!(
-        "{:<28} {:<28} {:<10} {}",
-        "id", "created_at", "size", "source"
-    );
+    println!("{:<28} {:<28} {:<10} source", "id", "created_at", "size");
     println!("{}", "-".repeat(90));
     for (id, path) in &backups {
         let fields = read_manifest(path).map_err(|e| format!("read manifest for {id}: {e}"))?;
@@ -432,12 +429,17 @@ fn cmd_verify(backup_dir: &Path, id: &str) -> Result<()> {
     let sidecar_prefix = if compressed {
         format!(
             "{}  {WAL_COPY_NAME}",
-            fields.get("stored_sha256").map(|s| s.as_str()).unwrap_or("")
+            fields
+                .get("stored_sha256")
+                .map(|s| s.as_str())
+                .unwrap_or("")
         )
     } else {
         format!("{expected_sha}  {WAL_COPY_NAME}")
     };
-    let sidecar_ok = sidecar.as_ref().map_or(false, |s| s.starts_with(&sidecar_prefix));
+    let sidecar_ok = sidecar
+        .as_ref()
+        .is_some_and(|s| s.starts_with(&sidecar_prefix));
 
     println!(
         "verify OK: id={} sha256={} size={} sidecar={} compression={}",
@@ -501,12 +503,16 @@ fn stream_id(wal_path: &Path) -> Result<String> {
     let abs = if wal_path.is_absolute() {
         wal_path.to_path_buf()
     } else {
-        std::env::current_dir().map_err(|e| format!("current dir: {e}"))?.join(wal_path)
+        std::env::current_dir()
+            .map_err(|e| format!("current dir: {e}"))?
+            .join(wal_path)
     };
     let mut norm = PathBuf::new();
     for c in abs.components() {
         match c {
-            std::path::Component::ParentDir => { norm.pop(); }
+            std::path::Component::ParentDir => {
+                norm.pop();
+            }
             std::path::Component::CurDir => {}
             c => norm.push(c.as_os_str()),
         }
@@ -756,10 +762,10 @@ fn lzss_compress(data: &[u8]) -> Vec<u8> {
         if best_len >= LZSS_MIN_MATCH {
             out.extend_from_slice(&(best_off as u16).to_le_bytes());
             out.push((best_len - LZSS_MIN_MATCH) as u8);
-            for i in pos..pos + best_len {
+            for (i, prev_slot) in prev.iter_mut().enumerate().take(pos + best_len).skip(pos) {
                 if i + 3 <= data.len() {
                     let h = lzss_hash3(data, i);
-                    prev[i] = head[h];
+                    *prev_slot = head[h];
                     head[h] = i;
                 }
             }
@@ -827,7 +833,7 @@ fn lzss_decompress(data: &[u8], expected: usize) -> Result<Vec<u8>> {
 
 fn compress_container(bytes: &[u8]) -> Vec<u8> {
     let block_size = COMPRESS_BLOCK_SIZE;
-    let block_count = (bytes.len() + block_size - 1) / block_size;
+    let block_count = bytes.len().div_ceil(block_size);
     let mut out = Vec::new();
     out.extend_from_slice(COMPRESS_MAGIC);
     out.push(COMPRESS_VERSION);
@@ -878,7 +884,10 @@ fn decompress_container(data: &[u8], threads: usize) -> Result<Vec<u8>> {
         return Err("compressed backup: invalid PDC1 header".into());
     }
     if data[4] != COMPRESS_VERSION {
-        return Err(format!("compressed backup: unsupported version {}", data[4]));
+        return Err(format!(
+            "compressed backup: unsupported version {}",
+            data[4]
+        ));
     }
     let block_size = u32::from_le_bytes(data[5..9].try_into().unwrap()) as usize;
     let orig_size = u64::from_le_bytes(data[9..17].try_into().unwrap()) as usize;
@@ -889,7 +898,7 @@ fn decompress_container(data: &[u8], threads: usize) -> Result<Vec<u8>> {
     let expected_blocks = if orig_size == 0 {
         0
     } else {
-        (orig_size + block_size - 1) / block_size
+        orig_size.div_ceil(block_size)
     };
     if block_count != expected_blocks {
         return Err("compressed backup: block count mismatch".into());
@@ -926,7 +935,7 @@ fn decompress_container(data: &[u8], threads: usize) -> Result<Vec<u8>> {
             parts[b] = decompress_one_block(data, mode, start, len, expected_len(b))?;
         }
     } else {
-        let chunk = (block_count + workers - 1) / workers;
+        let chunk = block_count.div_ceil(workers);
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for t in 0..workers {
@@ -939,7 +948,13 @@ fn decompress_container(data: &[u8], threads: usize) -> Result<Vec<u8>> {
                 handles.push(scope.spawn(move || {
                     let mut res: Vec<Result<Vec<u8>>> = Vec::with_capacity(end_b - start_b);
                     for (j, &(mode, s, len)) in blocks_slice.iter().enumerate() {
-                        res.push(decompress_one_block(data, mode, s, len, expected_len(start_b + j)));
+                        res.push(decompress_one_block(
+                            data,
+                            mode,
+                            s,
+                            len,
+                            expected_len(start_b + j),
+                        ));
                     }
                     res
                 }));
@@ -989,7 +1004,7 @@ fn cmd_verify_all(backup_dir: &Path, threads: usize) -> Result<()> {
         return Ok(());
     }
     let workers = threads.max(1).min(ids.len());
-    let chunk = (ids.len() + workers - 1) / workers;
+    let chunk = ids.len().div_ceil(workers);
     let errors: Vec<String> = std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for t in 0..workers {
@@ -1086,7 +1101,9 @@ fn cmd_retain(
     dry_run: bool,
 ) -> Result<()> {
     if keep_last.is_none() && keep_days.is_none() && !gfs {
-        return Err("retain: specify at least one policy (--keep-last N, --keep-days D, --gfs)".into());
+        return Err(
+            "retain: specify at least one policy (--keep-last N, --keep-days D, --gfs)".into(),
+        );
     }
     if !backup_dir.is_dir() {
         return Err(format!("backup dir not found: {}", backup_dir.display()));
@@ -1100,7 +1117,7 @@ fn cmd_retain(
                 if name.starts_with('.') {
                     continue; // internal stream dir, never pruned
                 }
-                let created = backup_created_secs(backup_dir, &name).unwrap_or(0);
+                let created = backup_created_secs(backup_dir, name).unwrap_or(0);
                 backups.push((name.to_string(), created));
             }
         }
@@ -1144,7 +1161,11 @@ fn cmd_retain(
                 seen_month.entry((y, m)).or_insert_with(|| id.clone());
             }
         }
-        for id in seen_day.values().chain(seen_week.values()).chain(seen_month.values()) {
+        for id in seen_day
+            .values()
+            .chain(seen_week.values())
+            .chain(seen_month.values())
+        {
             keep.insert(id.clone());
         }
     }
@@ -1156,7 +1177,8 @@ fn cmd_retain(
         if dry_run {
             println!("retain dry-run: would delete {id}");
         } else {
-            fs::remove_dir_all(backup_dir.join(id)).map_err(|e| format!("retain delete {id}: {e}"))?;
+            fs::remove_dir_all(backup_dir.join(id))
+                .map_err(|e| format!("retain delete {id}: {e}"))?;
             println!("retain deleted: {id}");
         }
         deleted += 1;
@@ -1201,7 +1223,9 @@ fn cmd_watch(
     let mut cycle: u64 = 0;
     loop {
         cycle += 1;
-        let source_size = fs::metadata(wal_path).map(|m| m.len() as usize).unwrap_or(0);
+        let source_size = fs::metadata(wal_path)
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
         let shipped_before = read_ship_state(&ship_stream_dir(backup_dir, &id));
         let lag = source_size.saturating_sub(shipped_before);
         let mut status = "ok";
@@ -1211,7 +1235,7 @@ fn cmd_watch(
             err_msg = e;
         }
         let mut base_created = false;
-        if status == "ok" && cycle % base_every.max(1) == 0 {
+        if status == "ok" && cycle.is_multiple_of(base_every.max(1)) {
             match cmd_create(wal_path, backup_dir, compress) {
                 Ok(()) => base_created = true,
                 Err(e) => {
@@ -1319,7 +1343,9 @@ fn run() -> Result<()> {
                 None => default_threads(),
             };
             if args.len() != 3 {
-                return Err("restore expects <backup-dir> <backup-id> <out-dir> [--threads N]".into());
+                return Err(
+                    "restore expects <backup-dir> <backup-id> <out-dir> [--threads N]".into(),
+                );
             }
             cmd_restore(Path::new(&args[0]), &args[1], Path::new(&args[2]), threads)
         }
@@ -1350,9 +1376,16 @@ fn run() -> Result<()> {
                 None => None,
             };
             if args.len() != 3 {
-                return Err("replay expects <backup-dir> <stream-id> <out-dir> [--to-offset N]".into());
+                return Err(
+                    "replay expects <backup-dir> <stream-id> <out-dir> [--to-offset N]".into(),
+                );
             }
-            cmd_replay(Path::new(&args[0]), &args[1], Path::new(&args[2]), to_offset)
+            cmd_replay(
+                Path::new(&args[0]),
+                &args[1],
+                Path::new(&args[2]),
+                to_offset,
+            )
         }
         "watch" => {
             let interval =
@@ -1439,7 +1472,8 @@ mod tests {
     fn tempdir() -> PathBuf {
         static NEXT_DIR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("polydb-backup-test-{}-{}", std::process::id(), n));
+        let dir =
+            std::env::temp_dir().join(format!("polydb-backup-test-{}-{}", std::process::id(), n));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -1661,7 +1695,10 @@ mod tests {
         assert!(data.len() > 3 * COMPRESS_BLOCK_SIZE);
         let container = compress_container(&data);
         assert!(container.starts_with(COMPRESS_MAGIC));
-        assert!(container.len() < data.len(), "WAL-like data should compress");
+        assert!(
+            container.len() < data.len(),
+            "WAL-like data should compress"
+        );
         let single = decompress_container(&container, 1).unwrap();
         let parallel = decompress_container(&container, 4).unwrap();
         assert_eq!(single, data);
@@ -1772,13 +1809,12 @@ mod tests {
     fn verify_all_parallel_detects_tamper() {
         let root = tempdir();
         let backup_dir = root.join("backups");
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         for i in 0..5u64 {
-            make_backup_at(
-                &backup_dir,
-                &format!("bk{i}"),
-                &rfc3339(now - i * 3600, 0),
-            );
+            make_backup_at(&backup_dir, &format!("bk{i}"), &rfc3339(now - i * 3600, 0));
         }
         cmd_verify_all(&backup_dir, 4).unwrap();
         // tamper one backup's WAL copy
@@ -1793,17 +1829,27 @@ mod tests {
     fn retain_keep_last_and_dry_run() {
         let root = tempdir();
         let backup_dir = root.join("backups");
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         for i in 0..5u64 {
             // bk0 oldest ... bk4 newest
-            make_backup_at(&backup_dir, &format!("bk{i}"), &rfc3339(now - (5 - i) * 3600, 0));
+            make_backup_at(
+                &backup_dir,
+                &format!("bk{i}"),
+                &rfc3339(now - (5 - i) * 3600, 0),
+            );
         }
         // dry run deletes nothing
         cmd_retain(&backup_dir, Some(2), None, false, true).unwrap();
         assert_eq!(listing(&backup_dir).len(), 5);
         // keep newest 2
         cmd_retain(&backup_dir, Some(2), None, false, false).unwrap();
-        assert_eq!(listing(&backup_dir), vec!["bk3".to_string(), "bk4".to_string()]);
+        assert_eq!(
+            listing(&backup_dir),
+            vec!["bk3".to_string(), "bk4".to_string()]
+        );
         // no policy -> fail closed
         assert!(cmd_retain(&backup_dir, None, None, false, false).is_err());
     }
@@ -1812,7 +1858,10 @@ mod tests {
     fn retain_keep_days_and_gfs_union() {
         let root = tempdir();
         let backup_dir = root.join("backups");
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         let day = 86400u64;
         make_backup_at(&backup_dir, "recent", &rfc3339(now - 3600, 0));
         make_backup_at(&backup_dir, "daily", &rfc3339(now - 3 * day, 0));
@@ -1823,7 +1872,10 @@ mod tests {
         // ancient (400d) falls outside every window and is pruned.
         cmd_retain(&backup_dir, None, None, true, false).unwrap();
         let remaining = listing(&backup_dir);
-        assert!(!remaining.contains(&"ancient".to_string()), "remaining={remaining:?}");
+        assert!(
+            !remaining.contains(&"ancient".to_string()),
+            "remaining={remaining:?}"
+        );
         assert!(remaining.contains(&"recent".to_string()));
         assert!(remaining.contains(&"monthly".to_string()));
         // union: keep-last 1 + keep-days 7 keeps recent (newest) and daily (<7d)
@@ -1845,9 +1897,14 @@ mod tests {
         cmd_ship(&wal, &backup_dir).unwrap();
         make_backup_at(&backup_dir, "old", &rfc3339(1_000_000_000, 0));
         cmd_retain(&backup_dir, Some(0), None, false, false).unwrap();
-        assert!(backup_dir.join(SHIP_DIR_NAME).is_dir(), ".ship must survive retention");
+        assert!(
+            backup_dir.join(SHIP_DIR_NAME).is_dir(),
+            ".ship must survive retention"
+        );
         let id = stream_id_of(&wal);
-        assert!(ship_stream_dir(&backup_dir, &id).join(SHIP_WAL_NAME).is_file());
+        assert!(ship_stream_dir(&backup_dir, &id)
+            .join(SHIP_WAL_NAME)
+            .is_file());
     }
 
     #[test]

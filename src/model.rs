@@ -1,6 +1,63 @@
 use crate::error::Result;
 
 pub const PROTOCOL_VERSION: u16 = 1;
+/// P5.8: IPC v2 adds HELLO/WELCOME version negotiation, DEADLINE, CANCEL and
+/// GOODBYE on top of the v1 frame format. v1 peers keep working unchanged.
+pub const PROTOCOL_VERSION_V2: u16 = 2;
+
+/// Optional protocol capabilities negotiated during the v2 handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capabilities {
+    pub deadline: bool,
+    pub cancel: bool,
+    pub graceful_shutdown: bool,
+}
+
+impl Capabilities {
+    pub fn v1() -> Self {
+        Self {
+            deadline: false,
+            cancel: false,
+            graceful_shutdown: false,
+        }
+    }
+    pub fn v2() -> Self {
+        Self {
+            deadline: true,
+            cancel: true,
+            graceful_shutdown: true,
+        }
+    }
+    pub fn tokens(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.deadline {
+            out.push("deadline");
+        }
+        if self.cancel {
+            out.push("cancel");
+        }
+        if self.graceful_shutdown {
+            out.push("goodbye");
+        }
+        out
+    }
+    pub fn from_tokens(s: &str) -> Result<Self> {
+        let mut caps = Self::v1();
+        for token in s.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            match token {
+                "deadline" => caps.deadline = true,
+                "cancel" => caps.cancel = true,
+                "goodbye" => caps.graceful_shutdown = true,
+                other => {
+                    return Err(crate::DbError::Invalid(format!(
+                        "unknown capability token: {other}"
+                    )))
+                }
+            }
+        }
+        Ok(caps)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataModel {

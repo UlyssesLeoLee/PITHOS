@@ -80,20 +80,40 @@ pub struct ClusterManager {
     sharding: RwLock<sharding::ShardMap>,
     replication: RwLock<replication::ReplicationStream>,
     gossip: RwLock<gossip::Gossip>,
+    // 2PC coordinator is wired up by the transaction layer (P5); kept here so
+    // cluster membership and transaction coordination share one lifecycle.
+    #[allow(dead_code)]
     transactions: RwLock<transactions::TwoPhaseCoordinator>,
 }
 
 impl ClusterManager {
     pub fn new(config: ClusterConfig) -> Result<Self> {
-        let ClusterConfig { node_id, nodes, election_ticks, .. } = config;
+        let ClusterConfig {
+            node_id,
+            nodes,
+            election_ticks,
+            ..
+        } = config;
         let peer_ids: Vec<NodeId> = nodes.iter().map(|n| n.id.clone()).collect();
         Ok(Self {
-            raft: RwLock::new(raft::RaftNode::new(node_id.clone(), peer_ids.clone(), election_ticks)),
+            raft: RwLock::new(raft::RaftNode::new(
+                node_id.clone(),
+                peer_ids.clone(),
+                election_ticks,
+            )),
             sharding: RwLock::new(sharding::ShardMap::new(nodes.len())),
-            replication: RwLock::new(replication::ReplicationStream::new(node_id.clone(), peer_ids)),
+            replication: RwLock::new(replication::ReplicationStream::new(
+                node_id.clone(),
+                peer_ids,
+            )),
             gossip: RwLock::new(gossip::Gossip::new(node_id.clone())),
             transactions: RwLock::new(transactions::TwoPhaseCoordinator::new()),
-            config: ClusterConfig { node_id, nodes, election_ticks, ..Default::default() },
+            config: ClusterConfig {
+                node_id,
+                nodes,
+                election_ticks,
+                ..Default::default()
+            },
         })
     }
 
@@ -106,7 +126,8 @@ impl ClusterManager {
     }
 
     pub fn role(&self) -> ClusterRole {
-        self.raft.read()
+        self.raft
+            .read()
             .map(|r| match r.role() {
                 raft::Role::Follower => ClusterRole::Follower,
                 raft::Role::Candidate => ClusterRole::Candidate,
@@ -124,7 +145,12 @@ impl ClusterManager {
     }
 
     /// Route a keyed command to the shard's owner and propose it through Raft.
-    pub fn execute(&self, namespace: &str, key: &str, command: crate::Command) -> Result<crate::Response> {
+    pub fn execute(
+        &self,
+        namespace: &str,
+        key: &str,
+        command: crate::Command,
+    ) -> Result<crate::Response> {
         let owner = self
             .sharding
             .read()
@@ -135,7 +161,7 @@ impl ClusterManager {
         let _index = self.propose(entry)?;
         // Apply immediately against the local in-memory WAL-free state for the
         // foundation; callers wire `execute` to their storage engine.
-        Ok(self.apply_command(&command)?)
+        self.apply_command(&command)
     }
 
     fn apply_command(&self, command: &crate::Command) -> Result<crate::Response> {
@@ -145,9 +171,9 @@ impl ClusterManager {
             crate::Command::Delete { .. } => Ok(crate::Response::Ack),
             crate::Command::Get { .. } => Ok(crate::Response::Value(None)),
             crate::Command::Scan { .. } => Ok(crate::Response::Items(Vec::new())),
-            crate::Command::SqlExec { .. } | crate::Command::SqlQuery { .. } => {
-                Err(DbError::Unsupported("SQL not served by cluster foundation".into()))
-            }
+            crate::Command::SqlExec { .. } | crate::Command::SqlQuery { .. } => Err(
+                DbError::Unsupported("SQL not served by cluster foundation".into()),
+            ),
         }
     }
 
@@ -155,25 +181,55 @@ impl ClusterManager {
         let node_id = node.id.clone();
         let address = node.address.clone();
         self.config.nodes.push(node);
-        self.raft.write().map_err(|_| DbError::Plugin("raft lock poisoned".into()))?.add_peer(node_id.clone());
-        self.sharding.write().map_err(|_| DbError::Plugin("sharding lock poisoned".into()))?.add_node(node_id.clone());
-        self.replication.write().map_err(|_| DbError::Plugin("replication lock poisoned".into()))?.add_peer(node_id.clone());
-        self.gossip.write().map_err(|_| DbError::Plugin("gossip lock poisoned".into()))?.add_member(node_id, address);
+        self.raft
+            .write()
+            .map_err(|_| DbError::Plugin("raft lock poisoned".into()))?
+            .add_peer(node_id.clone())?;
+        self.sharding
+            .write()
+            .map_err(|_| DbError::Plugin("sharding lock poisoned".into()))?
+            .add_node(node_id.clone());
+        self.replication
+            .write()
+            .map_err(|_| DbError::Plugin("replication lock poisoned".into()))?
+            .add_peer(node_id.clone());
+        self.gossip
+            .write()
+            .map_err(|_| DbError::Plugin("gossip lock poisoned".into()))?
+            .add_member(node_id, address);
         Ok(())
     }
 
     pub fn remove_node(&mut self, id: &NodeId) -> Result<()> {
         self.config.nodes.retain(|n| &n.id != id);
-        self.raft.write().map_err(|_| DbError::Plugin("raft lock poisoned".into()))?.remove_peer(id);
-        self.sharding.write().map_err(|_| DbError::Plugin("sharding lock poisoned".into()))?.remove_node(id);
-        self.replication.write().map_err(|_| DbError::Plugin("replication lock poisoned".into()))?.remove_peer(id);
-        self.gossip.write().map_err(|_| DbError::Plugin("gossip lock poisoned".into()))?.remove_member(id);
+        self.raft
+            .write()
+            .map_err(|_| DbError::Plugin("raft lock poisoned".into()))?
+            .remove_peer(id)?;
+        self.sharding
+            .write()
+            .map_err(|_| DbError::Plugin("sharding lock poisoned".into()))?
+            .remove_node(id);
+        self.replication
+            .write()
+            .map_err(|_| DbError::Plugin("replication lock poisoned".into()))?
+            .remove_peer(id);
+        self.gossip
+            .write()
+            .map_err(|_| DbError::Plugin("gossip lock poisoned".into()))?
+            .remove_member(id);
         Ok(())
     }
 
     pub fn health(&self) -> Result<()> {
-        self.raft.read().map_err(|_| DbError::Plugin("raft lock poisoned".into()))?.health()?;
-        self.gossip.read().map_err(|_| DbError::Plugin("gossip lock poisoned".into()))?.health()?;
+        self.raft
+            .read()
+            .map_err(|_| DbError::Plugin("raft lock poisoned".into()))?
+            .health()?;
+        self.gossip
+            .read()
+            .map_err(|_| DbError::Plugin("gossip lock poisoned".into()))?
+            .health()?;
         Ok(())
     }
 }
@@ -190,7 +246,11 @@ impl Default for ClusterManager {
 fn bincode_free_encode(command: &crate::Command) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     match command {
-        crate::Command::Put { namespace, key, value } => {
+        crate::Command::Put {
+            namespace,
+            key,
+            value,
+        } => {
             out.push(1);
             write_str(&mut out, namespace)?;
             write_str(&mut out, key)?;
@@ -243,15 +303,23 @@ fn write_bytes(out: &mut Vec<u8>, b: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Command;
 
     fn three_nodes() -> ClusterConfig {
         ClusterConfig {
             node_id: NodeId::new("n1"),
             nodes: vec![
-                Node { id: NodeId::new("n1"), address: "127.0.0.1:1".into() },
-                Node { id: NodeId::new("n2"), address: "127.0.0.1:2".into() },
-                Node { id: NodeId::new("n3"), address: "127.0.0.1:3".into() },
+                Node {
+                    id: NodeId::new("n1"),
+                    address: "127.0.0.1:1".into(),
+                },
+                Node {
+                    id: NodeId::new("n2"),
+                    address: "127.0.0.1:2".into(),
+                },
+                Node {
+                    id: NodeId::new("n3"),
+                    address: "127.0.0.1:3".into(),
+                },
             ],
             election_ticks: 5,
             ..Default::default()
@@ -268,7 +336,11 @@ mod tests {
     #[test]
     fn add_and_remove_node() {
         let mut m = ClusterManager::new(three_nodes()).unwrap();
-        m.add_node(Node { id: NodeId::new("n4"), address: "127.0.0.1:4".into() }).unwrap();
+        m.add_node(Node {
+            id: NodeId::new("n4"),
+            address: "127.0.0.1:4".into(),
+        })
+        .unwrap();
         assert_eq!(m.config().nodes.len(), 4);
         m.remove_node(&NodeId::new("n4")).unwrap();
         assert_eq!(m.config().nodes.len(), 3);
