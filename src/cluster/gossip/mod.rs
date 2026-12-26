@@ -14,14 +14,16 @@ pub enum MemberState {
 
 #[derive(Debug, Clone)]
 struct MemberInfo {
-    #[allow(dead_code)] // identity/address kept for member introspection
+    // Protocol bookkeeping kept for diagnostics and future failure reports;
+    // the live failure-detection path uses state/last_seen_tick/suspicion.
+    #[allow(dead_code)]
     id: usize, // index into interned ids
     #[allow(dead_code)]
     address: String,
     state: MemberState,
     last_seen_tick: u64,
     suspicion: u64,
-    #[allow(dead_code)] // gossip report counter, not yet surfaced
+    #[allow(dead_code)]
     reports: u64,
 }
 

@@ -316,8 +316,7 @@ impl RaftNode {
             {
                 success = true;
                 // Append new entries.
-                for (offset, entry) in entries.iter().enumerate() {
-                    let insert_idx = prev_log_index as usize + offset;
+                for (insert_idx, entry) in (prev_log_index as usize..).zip(entries.iter()) {
                     if insert_idx < self.log.len()
                         && self.log[insert_idx].index == entry.index
                         && self.log[insert_idx].term != entry.term

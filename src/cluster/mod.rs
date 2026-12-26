@@ -80,7 +80,9 @@ pub struct ClusterManager {
     sharding: RwLock<sharding::ShardMap>,
     replication: RwLock<replication::ReplicationStream>,
     gossip: RwLock<gossip::Gossip>,
-    #[allow(dead_code)] // 2PC coordinator wired but not driven by ClusterManager yet
+    // 2PC coordinator is wired up by the transaction layer (P5); kept here so
+    // cluster membership and transaction coordination share one lifecycle.
+    #[allow(dead_code)]
     transactions: RwLock<transactions::TwoPhaseCoordinator>,
 }
 

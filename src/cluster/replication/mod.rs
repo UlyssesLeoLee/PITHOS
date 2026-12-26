@@ -23,7 +23,9 @@ pub struct ReplicationEntry {
 /// Per-follower replication state.
 #[derive(Debug, Clone)]
 struct FollowerState {
-    #[allow(dead_code)] // kept for diagnostics; not read by the ship loop yet
+    // Identity is carried for diagnostics; replication keys followers by id
+    // in the owning map.
+    #[allow(dead_code)]
     id: crate::cluster::NodeId,
     next_index: u64,
     match_index: u64,

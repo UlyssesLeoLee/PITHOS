@@ -108,7 +108,7 @@ impl ObjectStore for FsObjectStore {
     fn get(&self, key: &str) -> Result<Vec<u8>> {
         let path = self.object_path(key);
         if !path.is_file() {
-            return Err(DbError::NotFound(format!("object not found: {key}")));
+            return Err(DbError::Missing(format!("object not found: {key}")));
         }
         fs::read(&path).map_err(|e| DbError::Io(io_err(format!("read object: {e}"))))
     }
@@ -204,7 +204,7 @@ impl ObjectStore for MemoryObjectStore {
         objects
             .get(key)
             .cloned()
-            .ok_or_else(|| DbError::NotFound(format!("object not found: {key}")))
+            .ok_or_else(|| DbError::Missing(format!("object not found: {key}")))
     }
 
     fn exists(&self, key: &str) -> Result<bool> {
@@ -332,7 +332,7 @@ impl S3ObjectStore {
         )?;
         match resp.status {
             200 | 206 => Ok(resp.body),
-            404 => Err(DbError::NotFound(format!("object not found: {key}"))),
+            404 => Err(DbError::Missing(format!("object not found: {key}"))),
             403 => Err(DbError::Invalid(
                 "S3 access denied (check credentials/bucket policy)".into(),
             )),
@@ -465,7 +465,7 @@ impl ObjectStore for S3ObjectStore {
         let resp = self.request("GET", &self.object_uri(key), &[], None, &[])?;
         match resp.status {
             200 => Ok(resp.body),
-            404 => Err(DbError::NotFound(format!("object not found: {key}"))),
+            404 => Err(DbError::Missing(format!("object not found: {key}"))),
             403 => Err(DbError::Invalid(
                 "S3 access denied (check credentials/bucket policy)".into(),
             )),
@@ -1285,10 +1285,10 @@ mod tests {
         // Range GET (parallel restore building block).
         let part = store.get_range("backups/big/wal.bin", 10, 19).unwrap();
         assert_eq!(part, &big[10..=19]);
-        // Missing key -> NotFound.
+        // Missing key -> Missing.
         assert!(matches!(
             store.get("backups/missing"),
-            Err(DbError::NotFound(_))
+            Err(DbError::Missing(_))
         ));
         assert!(!store.exists("backups/missing").unwrap());
         // Wrong secret -> server rejects the signature (403).

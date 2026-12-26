@@ -3,8 +3,6 @@
 //! Dependency-free: jump consistent hashing (primary) and rendezvous (highest
 //! random weight) hashing, both deterministic and stable across nodes.
 
-#[cfg(test)]
-use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// Identifier for a shard.
@@ -201,6 +199,7 @@ impl Default for ShardMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn jump_hash_is_deterministic_and_stable() {

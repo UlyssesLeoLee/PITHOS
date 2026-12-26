@@ -7,7 +7,7 @@
 //! Layout (fs root or S3 key prefix `<backup-dir>`):
 //! ```text
 //! <backup-dir>/<id>/manifest      key=value metadata
-//! <backup-dir>/<id>/wal.bin       raw WAL | PDC1 frame (lz4) | PDE1 envelope
+//! <backup-dir>/<id>/wal.bin       raw WAL | PDL4 frame (lz4) | PDC1 container (lzss) | PDE1 envelope
 //! <backup-dir>/<id>/sha256.txt    sha256 of the *raw* WAL
 //! <backup-dir>/<stream>/wal.bin   continuously shipped WAL bytes
 //! <backup-dir>/<stream>/index     ship index: ts=<unix> start=<off> end=<off>
@@ -16,18 +16,19 @@
 //!
 //! Commands:
 //! ```text
-//! create <wal> <backup-dir> [--compress none|lz4] [--encrypt --kms-key-file F
+//! create <wal> <backup-dir> [--compress none|lz4|lzss] [--encrypt --kms-key-file F
 //!        --key-id ID] [--now RFC3339]
 //! list <backup-dir>
 //! verify <backup-dir> <id> [--kms-key-file F]
+//! verify-all <backup-dir> [--kms-key-file F]
 //! restore <backup-dir> <id> <target> [--parallel N] [--kms-key-file F]
 //! delete <backup-dir> <id>
 //! ship <wal> <backup-dir> <stream> [--now RFC3339]
 //! replay <backup-dir> <stream> <target> [--to-offset N | --to-timestamp T]
 //! retention <backup-dir> [--keep-last N] [--keep-within-days D] [--gfs]
-//!        [--dry-run] [--now RFC3339]
+//!        [--dry-run] [--now RFC3339]   (alias: retain)
 //! schedule <wal> <backup-dir> <stream> [--interval-secs N | --cron "m h dom mon dow"]
-//!        [--duration-secs S] [--max-runs K]
+//!        [--duration-secs S] [--max-runs K] [--base-every C] [--lag-alert-bytes B]
 //! metrics <backup-dir> [--wal <path>]
 //! ```
 //! Cloud flags (all commands): `--storage s3 --endpoint http://host:port
@@ -496,7 +497,10 @@ fn decode_payload(
     if backup_codec::is_frame(&data) {
         data = backup_codec::frame_decode(&data).map_err(err)?;
     } else if m.compression()? != Algo::None {
-        return Err("manifest declares compression but payload is not a PDC1 frame".into());
+        return Err(
+            "manifest declares compression but payload is not a compressed frame (PDL4/PDC1)"
+                .into(),
+        );
     }
     Ok(data)
 }
@@ -617,6 +621,41 @@ fn cmd_verify(backend: &Backend, id: &str, master: Option<[u8; 32]>) -> Result<S
         return Err("verify: FAIL sha256.txt mismatch".into());
     }
     Ok(format!("verify: OK id={id} records={records}"))
+}
+
+fn cmd_verify_all(backend: &Backend, master: Option<[u8; 32]>) -> Result<String> {
+    let mut out = String::new();
+    let mut ok = 0u64;
+    let mut fail = 0u64;
+    let mut failed_ids: Vec<String> = Vec::new();
+    for id in backend.list_entries()? {
+        if id.starts_with('.') {
+            continue;
+        }
+        if load_manifest(backend, &id).is_err() {
+            continue; // stream dirs etc.
+        }
+        match cmd_verify(backend, &id, master) {
+            Ok(line) => {
+                ok += 1;
+                out.push_str(&line);
+                out.push('\n');
+            }
+            Err(e) => {
+                fail += 1;
+                failed_ids.push(id.clone());
+                out.push_str(&format!("verify: FAIL id={id} {e}\n"));
+            }
+        }
+    }
+    out.push_str(&format!("verify-all: ok={ok} fail={fail}\n"));
+    if fail > 0 {
+        return Err(format!(
+            "{out}verify-all: failed ids: {}",
+            failed_ids.join(", ")
+        ));
+    }
+    Ok(out)
 }
 
 fn cmd_restore(
@@ -1049,14 +1088,22 @@ struct ScheduleOpts {
     cron: Option<CronExpr>,
     duration_secs: Option<u64>,
     max_runs: Option<u64>,
+    /// Every C cycles take a full base backup instead of shipping (ULYS-362 watch parity).
+    base_every: Option<u64>,
+    /// Emit a lag alert when local WAL exceeds shipped bytes by B (0 = every cycle).
+    lag_alert_bytes: Option<u64>,
 }
 
 fn cmd_schedule(backend: &Backend, wal: &str, stream: &str, opts: &ScheduleOpts) -> Result<String> {
     if opts.interval_secs.is_none() && opts.cron.is_none() {
         return Err("schedule needs --interval-secs or --cron".into());
     }
+    if opts.base_every == Some(0) {
+        return Err("--base-every must be > 0".into());
+    }
     let start = now_unix();
     let mut runs = 0u64;
+    let mut cycles = 0u64;
     let mut last_ship: Option<u64> = None;
     let mut last_cron_minute: Option<u64> = None;
     let mut out = String::new();
@@ -1080,9 +1127,38 @@ fn cmd_schedule(backend: &Backend, wal: &str, stream: &str, opts: &ScheduleOpts)
             last_ship.map(|t| now - t >= iv).unwrap_or(true)
         };
         if due {
-            let line = ship_at(backend, wal, stream, now)?;
-            out.push_str(&line);
-            out.push('\n');
+            cycles += 1;
+            let base_due = opts
+                .base_every
+                .map(|c| cycles.is_multiple_of(c))
+                .unwrap_or(false);
+            if base_due {
+                let bopts = CreateOpts {
+                    compress: Algo::None,
+                    master: None,
+                    key_id: None,
+                    now,
+                };
+                let id = cmd_create(backend, wal, &bopts)?;
+                out.push_str(&format!("base: created {id}\n"));
+            } else {
+                let line = ship_at(backend, wal, stream, now)?;
+                out.push_str(&line);
+                out.push('\n');
+            }
+            if let Some(threshold) = opts.lag_alert_bytes {
+                let local_len = std::fs::metadata(wal).map(|m| m.len()).unwrap_or(0);
+                let shipped_len = backend
+                    .get(&format!("{stream}/wal.bin"))
+                    .map(|b| b.len() as u64)
+                    .unwrap_or(0);
+                let lag = local_len.saturating_sub(shipped_len);
+                if lag >= threshold {
+                    out.push_str(&format!(
+                        "ALERT backup_lag: local={local_len} shipped={shipped_len} lag={lag} (threshold={threshold})\n"
+                    ));
+                }
+            }
             runs += 1;
             last_ship = Some(now);
             last_cron_minute = Some(now / 60);
@@ -1224,6 +1300,8 @@ fn parse_args(argv: &[String]) -> Result<Args> {
         "--cron",
         "--duration-secs",
         "--max-runs",
+        "--base-every",
+        "--lag-alert-bytes",
         "--storage",
         "--endpoint",
         "--bucket",
@@ -1290,15 +1368,16 @@ fn usage() -> String {
     "polydb-backup — P5.7 backup / cloud / PITR (pure std)
 
 usage:
-  create <wal> <backup-dir> [--compress none|lz4] [--encrypt --kms-key-file F --key-id ID] [--now RFC3339]
+  create <wal> <backup-dir> [--compress none|lz4|lzss] [--encrypt --kms-key-file F --key-id ID] [--now RFC3339]
   list <backup-dir>
   verify <backup-dir> <id> [--kms-key-file F]
+  verify-all <backup-dir> [--kms-key-file F]
   restore <backup-dir> <id> <target> [--parallel N] [--kms-key-file F]
   delete <backup-dir> <id>
   ship <wal> <backup-dir> <stream> [--now RFC3339]
   replay <backup-dir> <stream> <target> [--to-offset N | --to-timestamp T]
-  retention <backup-dir> [--keep-last N] [--keep-within-days D] [--gfs] [--dry-run] [--now RFC3339]
-  schedule <wal> <backup-dir> <stream> [--interval-secs N | --cron \"m h dom mon dow\"] [--duration-secs S] [--max-runs K]
+  retention <backup-dir> [--keep-last N] [--keep-within-days D] [--gfs] [--dry-run] [--now RFC3339]  (alias: retain)
+  schedule <wal> <backup-dir> <stream> [--interval-secs N | --cron \"m h dom mon dow\"] [--duration-secs S] [--max-runs K] [--base-every C] [--lag-alert-bytes B]
   metrics <backup-dir> [--wal <path>]
 
 cloud flags (any command): --storage s3 --endpoint http://host:port --bucket B [--region R]
@@ -1347,6 +1426,10 @@ fn run(argv: &[String]) -> Result<String> {
             let backend = Backend::parse(args.pos(0)?, &cloud)?;
             cmd_verify(&backend, args.pos(1)?, args.master()?)
         }
+        "verify-all" => {
+            let backend = Backend::parse(args.pos(0)?, &cloud)?;
+            cmd_verify_all(&backend, args.master()?)
+        }
         "restore" => {
             let backend = Backend::parse(args.pos(0)?, &cloud)?;
             let parallel: usize = args
@@ -1392,7 +1475,7 @@ fn run(argv: &[String]) -> Result<String> {
             };
             cmd_replay(&backend, stream, target, &to)
         }
-        "retention" => {
+        "retention" | "retain" => {
             let backend = Backend::parse(args.pos(0)?, &cloud)?;
             let opts = RetentionOpts {
                 keep_last: args
@@ -1432,6 +1515,16 @@ fn run(argv: &[String]) -> Result<String> {
                     .map(|v| v.parse::<u64>())
                     .transpose()
                     .map_err(|_| "--max-runs must be an integer".to_string())?,
+                base_every: args
+                    .flag("--base-every")
+                    .map(|v| v.parse::<u64>())
+                    .transpose()
+                    .map_err(|_| "--base-every must be an integer".to_string())?,
+                lag_alert_bytes: args
+                    .flag("--lag-alert-bytes")
+                    .map(|v| v.parse::<u64>())
+                    .transpose()
+                    .map_err(|_| "--lag-alert-bytes must be an integer".to_string())?,
             };
             if opts.interval_secs == Some(0) {
                 return Err("--interval-secs must be > 0".into());
@@ -1901,6 +1994,8 @@ mod tests {
             cron: None,
             duration_secs: Some(10),
             max_runs: Some(2),
+            base_every: None,
+            lag_alert_bytes: None,
         };
         let out = cmd_schedule(&b, wal.to_str().unwrap(), "main", &opts).unwrap();
         assert!(out.contains("schedule: finished runs=2"));
@@ -2200,6 +2295,155 @@ mod tests {
         let out = cmd_retention(&b, &opts).unwrap();
         assert!(out.contains("1 kept, 1 deleted"));
         mock.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lzss_create_verify_restore_roundtrip() {
+        let root = temp_dir("lzss");
+        let wal = root.join("source.wal");
+        // Repetitive payload so LZSS actually compresses.
+        let mut bytes = Vec::new();
+        for i in 0..200 {
+            bytes.extend(wal_record(
+                1,
+                "kv",
+                &format!("key{}", i % 7),
+                &vec![b'x'; 512],
+            ));
+        }
+        std::fs::write(&wal, &bytes).unwrap();
+        let b = fs_backend(&root.join("backups"));
+        let opts = CreateOpts {
+            compress: Algo::Lzss,
+            master: None,
+            key_id: None,
+            now: T0,
+        };
+        let id = extract_id(&cmd_create(&b, wal.to_str().unwrap(), &opts).unwrap());
+        let stored = b.get(&format!("{id}/wal.bin")).unwrap();
+        assert_eq!(&stored[..4], backup_codec::LZSS_MAGIC);
+        assert!(
+            stored.len() < bytes.len(),
+            "lzss should compress repetitive WAL"
+        );
+        assert!(cmd_verify(&b, &id, None).unwrap().contains("verify: OK"));
+        let target = root.join("restored.wal");
+        cmd_restore(&b, &id, target.to_str().unwrap(), 4, None).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lzss_parallel_decompress_matches_serial() {
+        let mut data = Vec::new();
+        for i in 0..4000 {
+            data.extend_from_slice(
+                format!("record-{i:06}-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n").as_bytes(),
+            );
+        }
+        let framed = backup_codec::frame_encode(&data, Algo::Lzss).unwrap();
+        let serial = backup_codec::lzss_container_decode(&framed, 1).unwrap();
+        let parallel = backup_codec::lzss_container_decode(&framed, 8).unwrap();
+        assert_eq!(serial, data);
+        assert_eq!(parallel, data);
+    }
+
+    #[test]
+    fn lzss_corrupt_container_fails_closed() {
+        let data = vec![b'a'; 200_000];
+        let mut framed = backup_codec::frame_encode(&data, Algo::Lzss).unwrap();
+        let last = framed.len() - 1;
+        framed[last] ^= 0xFF;
+        assert!(backup_codec::lzss_container_decode(&framed, 4).is_err());
+    }
+
+    #[test]
+    fn verify_all_reports_corruption() {
+        let root = temp_dir("verifyall");
+        let wal = root.join("source.wal");
+        make_wal(&wal, 3);
+        let b = fs_backend(&root.join("backups"));
+        let id1 = extract_id(&cmd_create(&b, wal.to_str().unwrap(), &default_create(T0)).unwrap());
+        let _id2 =
+            extract_id(&cmd_create(&b, wal.to_str().unwrap(), &default_create(T0 + 1)).unwrap());
+        assert!(cmd_verify_all(&b, None)
+            .unwrap()
+            .contains("verify-all: ok=2 fail=0"));
+        // Corrupt one backup's WAL payload.
+        let key = format!("{id1}/wal.bin");
+        let mut blob = b.get(&key).unwrap();
+        let last = blob.len() - 1;
+        blob[last] ^= 0xFF;
+        b.put(&key, &blob).unwrap();
+        let err = cmd_verify_all(&b, None).unwrap_err();
+        assert!(err.contains("fail=1"), "{err}");
+        assert!(err.contains(&id1), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn schedule_base_every_creates_full_backups() {
+        let root = temp_dir("baseevery");
+        let wal = root.join("source.wal");
+        make_wal(&wal, 2);
+        let b = fs_backend(&root.join("cloud"));
+        let opts = ScheduleOpts {
+            interval_secs: Some(1),
+            cron: None,
+            duration_secs: Some(10),
+            max_runs: Some(2),
+            base_every: Some(1),
+            lag_alert_bytes: None,
+        };
+        let out = cmd_schedule(&b, wal.to_str().unwrap(), "main", &opts).unwrap();
+        assert_eq!(out.matches("base: created").count(), 2);
+        assert!(out.contains("schedule: finished runs=2"));
+        // Two full backups exist (no stream shipping when base_every=1).
+        assert!(b.get("main/wal.bin").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn schedule_lag_alert_fires() {
+        let root = temp_dir("lagalert");
+        let wal = root.join("source.wal");
+        make_wal(&wal, 2);
+        let b = fs_backend(&root.join("cloud"));
+        // Ship once so the stream exists, then grow the local WAL beyond it.
+        ship_at(&b, wal.to_str().unwrap(), "main", T0).unwrap();
+        let mut grown = std::fs::read(&wal).unwrap();
+        grown.extend(wal_record(1, "kv", "extra", &vec![b'z'; 4096]));
+        std::fs::write(&wal, &grown).unwrap();
+        let opts = ScheduleOpts {
+            interval_secs: Some(1),
+            cron: None,
+            duration_secs: Some(10),
+            max_runs: Some(1),
+            base_every: None,
+            lag_alert_bytes: Some(0),
+        };
+        let out = cmd_schedule(&b, wal.to_str().unwrap(), "main", &opts).unwrap();
+        assert!(out.contains("ALERT backup_lag"), "{out}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retain_alias_matches_retention() {
+        let root = temp_dir("retainalias");
+        let b = fs_backend(&root.join("backups"));
+        fabricate_backup(&b, "old", &rfc3339(T0 - 40 * 86400));
+        fabricate_backup(&b, "new", &rfc3339(T0));
+        let out = run(&[
+            "retain".to_string(),
+            root.join("backups").to_str().unwrap().to_string(),
+            "--keep-last".to_string(),
+            "1".to_string(),
+            "--now".to_string(),
+            rfc3339(T0),
+        ])
+        .unwrap();
+        assert!(out.contains("1 kept, 1 deleted"), "{out}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -23,7 +23,7 @@ use std::sync::OnceLock;
 
 type Result<T> = StdResult<T, DbError>;
 
-pub const FRAME_MAGIC: &[u8; 4] = b"PDC1";
+pub const FRAME_MAGIC: &[u8; 4] = b"PDL4";
 pub const FRAME_VERSION: u8 = 1;
 pub const FRAME_HEADER_LEN: usize = 20;
 pub const ENVELOPE_MAGIC: &[u8; 4] = b"PDE1";
@@ -33,6 +33,7 @@ pub const ENVELOPE_MAGIC: &[u8; 4] = b"PDE1";
 pub enum Algo {
     None,
     Lz4,
+    Lzss,
 }
 
 impl Algo {
@@ -40,14 +41,16 @@ impl Algo {
         match self {
             Self::None => "none",
             Self::Lz4 => "lz4",
+            Self::Lzss => "lzss",
         }
     }
     pub fn parse(s: &str) -> Result<Self> {
         match s {
             "none" => Ok(Self::None),
             "lz4" => Ok(Self::Lz4),
+            "lzss" => Ok(Self::Lzss),
             other => Err(DbError::Invalid(format!(
-                "unknown compression algorithm '{other}' (expected none|lz4)"
+                "unknown compression algorithm '{other}' (expected none|lz4|lzss)"
             ))),
         }
     }
@@ -55,12 +58,14 @@ impl Algo {
         match self {
             Self::None => 0,
             Self::Lz4 => 1,
+            Self::Lzss => 2,
         }
     }
     fn from_code(c: u8) -> Result<Self> {
         match c {
             0 => Ok(Self::None),
             1 => Ok(Self::Lz4),
+            2 => Ok(Self::Lzss),
             _ => Err(DbError::Corrupt(format!("unknown frame algo code {c}"))),
         }
     }
@@ -266,11 +271,16 @@ pub fn lz4_decompress(input: &[u8], expected_size: usize) -> Result<Vec<u8>> {
 
 // ---- Framed container ----
 
-/// Wrap `data` in a `PDC1` frame using `algo`.
+/// Wrap `data` using `algo`: `PDL4` frame for none/lz4, `PDC1` block container
+/// for lzss (ULYS-362, parallel-decompressible).
 pub fn frame_encode(data: &[u8], algo: Algo) -> Result<Vec<u8>> {
+    if algo == Algo::Lzss {
+        return Ok(lzss_container_encode(data));
+    }
     let payload = match algo {
         Algo::None => data.to_vec(),
         Algo::Lz4 => lz4_compress(data),
+        Algo::Lzss => unreachable!(),
     };
     let mut out = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
     out.extend_from_slice(FRAME_MAGIC);
@@ -284,8 +294,13 @@ pub fn frame_encode(data: &[u8], algo: Algo) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Decode a `PDC1` frame, verifying version, size and CRC32.
+/// Decode a `PDL4` frame or `PDC1` lzss container, verifying version, size and
+/// CRC32 (frame) / per-block integrity (container). `threads` parallelizes lzss
+/// block decompression.
 pub fn frame_decode(bytes: &[u8]) -> Result<Vec<u8>> {
+    if bytes.len() >= 4 && &bytes[0..4] == LZSS_MAGIC {
+        return lzss_container_decode(bytes, 1);
+    }
     if bytes.len() < FRAME_HEADER_LEN {
         return Err(DbError::Corrupt("frame: truncated header".into()));
     }
@@ -310,6 +325,7 @@ pub fn frame_decode(bytes: &[u8]) -> Result<Vec<u8>> {
             payload.to_vec()
         }
         Algo::Lz4 => lz4_decompress(payload, orig_size)?,
+        Algo::Lzss => return Err(DbError::Corrupt("frame: lzss uses PDC1 container".into())),
     };
     if crc32(&data) != crc {
         return Err(DbError::Corrupt("frame: CRC32 mismatch".into()));
@@ -317,9 +333,313 @@ pub fn frame_decode(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-/// True when `bytes` begins with the frame magic.
+/// True when `bytes` begins with a recognized compression magic (PDL4 / PDC1).
 pub fn is_frame(bytes: &[u8]) -> bool {
-    bytes.len() >= 4 && &bytes[0..4] == FRAME_MAGIC
+    bytes.len() >= 4 && (&bytes[0..4] == FRAME_MAGIC || &bytes[0..4] == LZSS_MAGIC)
+}
+
+// ---- LZSS block compression (ULYS-362, pure std, parallel-decompressible) ----
+//
+// PDC1 container: [magic "PDC1"][version u8][block_size u32 LE][orig_size u64 LE]
+//                 [block_count u32 LE] then per block [mode u8][len u32 LE][bytes]
+// mode 0 = stored (incompressible block), mode 1 = LZSS token stream.
+// Blocks are independent so restore can decompress them in parallel threads.
+
+pub const LZSS_MAGIC: &[u8; 4] = b"PDC1";
+const LZSS_VERSION: u8 = 1;
+const LZSS_BLOCK_SIZE: usize = 64 * 1024;
+const LZSS_MIN_MATCH: usize = 3;
+const LZSS_MAX_MATCH: usize = 258; // 3..=258 encoded as (len - 3) in one byte
+const LZSS_WINDOW: usize = 65535; // back-reference offset fits u16
+
+fn lzss_hash3(data: &[u8], p: usize) -> usize {
+    let v = ((data[p] as u32) << 16) | ((data[p + 1] as u32) << 8) | (data[p + 2] as u32);
+    (v.wrapping_mul(2654435761) >> 16) as usize & 0xFFFF
+}
+
+/// Greedy LZSS with a 64K hash-chain window. Token stream: one flag byte per
+/// 8 tokens (bit set = literal byte, bit clear = match: offset u16 LE + (len-3) u8).
+fn lzss_compress(data: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(data.len() / 2 + 16);
+    if data.is_empty() {
+        return out;
+    }
+    let mut head = vec![usize::MAX; 1 << 16];
+    let mut prev = vec![usize::MAX; data.len()];
+    let mut flag_idx = 0usize;
+    let mut flags = 0u8;
+    let mut nbits = 0u32;
+    out.push(0); // placeholder for the first flag byte
+    let mut pos = 0usize;
+    while pos < data.len() {
+        if nbits == 8 {
+            out[flag_idx] = flags;
+            flag_idx = out.len();
+            out.push(0);
+            flags = 0;
+            nbits = 0;
+        }
+        let mut best_len = 0usize;
+        let mut best_off = 0usize;
+        if pos + 3 <= data.len() {
+            let max_len = (data.len() - pos).min(LZSS_MAX_MATCH);
+            let mut cand = head[lzss_hash3(data, pos)];
+            let mut chain = 0;
+            while cand != usize::MAX && chain < 64 {
+                if cand < pos && pos - cand <= LZSS_WINDOW {
+                    let mut l = 0usize;
+                    while l < max_len && data[cand + l] == data[pos + l] {
+                        l += 1;
+                    }
+                    if l > best_len {
+                        best_len = l;
+                        best_off = pos - cand;
+                        if l == max_len {
+                            break;
+                        }
+                    }
+                }
+                cand = prev[cand];
+                chain += 1;
+            }
+        }
+        if best_len >= LZSS_MIN_MATCH {
+            out.extend_from_slice(&(best_off as u16).to_le_bytes());
+            out.push((best_len - LZSS_MIN_MATCH) as u8);
+            for (i, prev_slot) in prev.iter_mut().enumerate().take(pos + best_len).skip(pos) {
+                if i + 3 <= data.len() {
+                    let h = lzss_hash3(data, i);
+                    *prev_slot = head[h];
+                    head[h] = i;
+                }
+            }
+            pos += best_len;
+        } else {
+            flags |= 1 << nbits;
+            out.push(data[pos]);
+            if pos + 3 <= data.len() {
+                let h = lzss_hash3(data, pos);
+                prev[pos] = head[h];
+                head[h] = pos;
+            }
+            pos += 1;
+        }
+        nbits += 1;
+    }
+    out[flag_idx] = flags;
+    out
+}
+
+/// Fail-closed LZSS decoder: any truncation, invalid back-reference or output
+/// overrun is an error, never silent partial output.
+fn lzss_decompress(data: &[u8], expected: usize) -> Result<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::with_capacity(expected);
+    let mut i = 0usize;
+    while out.len() < expected {
+        if i >= data.len() {
+            return Err(DbError::Corrupt(
+                "lzss: truncated token stream (flag byte)".into(),
+            ));
+        }
+        let flags = data[i];
+        i += 1;
+        for bit in 0..8 {
+            if out.len() >= expected {
+                break;
+            }
+            if flags & (1u8 << bit) != 0 {
+                if i >= data.len() {
+                    return Err(DbError::Corrupt("lzss: truncated literal".into()));
+                }
+                out.push(data[i]);
+                i += 1;
+            } else {
+                if i + 3 > data.len() {
+                    return Err(DbError::Corrupt("lzss: truncated match token".into()));
+                }
+                let off = u16::from_le_bytes([data[i], data[i + 1]]) as usize;
+                let len = data[i + 2] as usize + LZSS_MIN_MATCH;
+                i += 3;
+                if off == 0 || off > out.len() {
+                    return Err(DbError::Corrupt(format!(
+                        "lzss: invalid back-reference offset {off}"
+                    )));
+                }
+                if out.len() + len > expected {
+                    return Err(DbError::Corrupt("lzss: output overrun".into()));
+                }
+                let start = out.len() - off;
+                for k in 0..len {
+                    let b = out[start + k];
+                    out.push(b);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn lzss_container_encode(bytes: &[u8]) -> Vec<u8> {
+    let block_size = LZSS_BLOCK_SIZE;
+    let block_count = bytes.len().div_ceil(block_size);
+    let mut out = Vec::new();
+    out.extend_from_slice(LZSS_MAGIC);
+    out.push(LZSS_VERSION);
+    out.extend_from_slice(&(block_size as u32).to_le_bytes());
+    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(block_count as u32).to_le_bytes());
+    for chunk in bytes.chunks(block_size) {
+        let comp = lzss_compress(chunk);
+        if comp.len() + 5 < chunk.len() {
+            out.push(1);
+            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            out.extend_from_slice(&comp);
+        } else {
+            out.push(0);
+            out.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+    }
+    out
+}
+
+fn lzss_decompress_one_block(
+    data: &[u8],
+    mode: u8,
+    start: usize,
+    len: usize,
+    expected: usize,
+) -> Result<Vec<u8>> {
+    let raw = &data[start..start + len];
+    if mode == 0 {
+        if raw.len() != expected {
+            return Err(DbError::Corrupt(format!(
+                "compressed backup: stored block size mismatch (expected {expected}, got {})",
+                raw.len()
+            )));
+        }
+        Ok(raw.to_vec())
+    } else {
+        lzss_decompress(raw, expected)
+    }
+}
+
+/// Decompress a PDC1 container. Blocks are independent, so up to `threads`
+/// worker threads decompress disjoint block ranges in parallel (ULYS-362
+/// parallel restore). Fails closed on any corrupt block.
+pub fn lzss_container_decode(data: &[u8], threads: usize) -> Result<Vec<u8>> {
+    if data.len() < 21 || &data[..4] != LZSS_MAGIC {
+        return Err(DbError::Corrupt(
+            "compressed backup: invalid PDC1 header".into(),
+        ));
+    }
+    if data[4] != LZSS_VERSION {
+        return Err(DbError::Corrupt(format!(
+            "compressed backup: unsupported version {}",
+            data[4]
+        )));
+    }
+    let block_size = u32::from_le_bytes(data[5..9].try_into().unwrap()) as usize;
+    let orig_size = u64::from_le_bytes(data[9..17].try_into().unwrap()) as usize;
+    let block_count = u32::from_le_bytes(data[17..21].try_into().unwrap()) as usize;
+    if block_size == 0 || block_size > 16 * 1024 * 1024 {
+        return Err(DbError::Corrupt(
+            "compressed backup: invalid block size".into(),
+        ));
+    }
+    let expected_blocks = if orig_size == 0 {
+        0
+    } else {
+        orig_size.div_ceil(block_size)
+    };
+    if block_count != expected_blocks {
+        return Err(DbError::Corrupt(
+            "compressed backup: block count mismatch".into(),
+        ));
+    }
+    let mut blocks: Vec<(u8, usize, usize)> = Vec::with_capacity(block_count);
+    let mut cursor = 21usize;
+    for b in 0..block_count {
+        if cursor + 5 > data.len() {
+            return Err(DbError::Corrupt(format!(
+                "compressed backup: truncated block header {b}"
+            )));
+        }
+        let mode = data[cursor];
+        let len = u32::from_le_bytes(data[cursor + 1..cursor + 5].try_into().unwrap()) as usize;
+        cursor += 5;
+        if mode > 1 {
+            return Err(DbError::Corrupt(format!(
+                "compressed backup: unknown block mode {mode}"
+            )));
+        }
+        if cursor + len > data.len() {
+            return Err(DbError::Corrupt(format!(
+                "compressed backup: truncated block body {b}"
+            )));
+        }
+        blocks.push((mode, cursor, len));
+        cursor += len;
+    }
+    let expected_len = |b: usize| -> usize {
+        if b + 1 < block_count {
+            block_size
+        } else {
+            orig_size - block_size * (block_count - 1)
+        }
+    };
+    let mut parts: Vec<Vec<u8>> = vec![Vec::new(); block_count];
+    let workers = threads.max(1).min(block_count.max(1));
+    if workers <= 1 || block_count <= 1 {
+        for (b, &(mode, start, len)) in blocks.iter().enumerate() {
+            parts[b] = lzss_decompress_one_block(data, mode, start, len, expected_len(b))?;
+        }
+    } else {
+        let chunk = block_count.div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for t in 0..workers {
+                let start_b = t * chunk;
+                if start_b >= block_count {
+                    break;
+                }
+                let end_b = (start_b + chunk).min(block_count);
+                let blocks_slice = &blocks[start_b..end_b];
+                handles.push(scope.spawn(move || {
+                    let mut res: Vec<Result<Vec<u8>>> = Vec::with_capacity(end_b - start_b);
+                    for (j, &(mode, s, len)) in blocks_slice.iter().enumerate() {
+                        res.push(lzss_decompress_one_block(
+                            data,
+                            mode,
+                            s,
+                            len,
+                            expected_len(start_b + j),
+                        ));
+                    }
+                    res
+                }));
+            }
+            for (t, handle) in handles.into_iter().enumerate() {
+                let results = handle.join().map_err(|_| {
+                    DbError::Corrupt("compressed backup: decompression thread panicked".into())
+                })?;
+                for (j, r) in results.into_iter().enumerate() {
+                    parts[t * chunk + j] = r?;
+                }
+            }
+            Ok::<(), DbError>(())
+        })?;
+    }
+    let mut out = Vec::with_capacity(orig_size);
+    for p in parts {
+        out.extend_from_slice(&p);
+    }
+    if out.len() != orig_size {
+        return Err(DbError::Corrupt(
+            "compressed backup: size mismatch after decompression".into(),
+        ));
+    }
+    Ok(out)
 }
 
 // ---- Envelope serialization (`PDE1`) ----

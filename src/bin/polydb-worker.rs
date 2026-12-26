@@ -1,7 +1,11 @@
-//! Standalone persistent KV/Document plugin executable (stdio binary IPC v1).
+//! Standalone persistent KV/Document plugin executable (stdio binary IPC).
+//! Speaks v1 by default; a HELLO handshake negotiates v2, which adds
+//! per-request deadlines, cancellation and graceful GOODBYE shutdown.
+use polydb::model::{Capabilities, PROTOCOL_VERSION, PROTOCOL_VERSION_V2};
 use polydb::wire::{self, Message};
 use polydb::{Command, DataModel, Engine, Response, WalEngine};
 use std::io::{stdin, stdout, BufReader, BufWriter};
+use std::time::{Duration, Instant};
 
 fn as_command(msg: &Message) -> polydb::Result<Command> {
     use wire::*;
@@ -71,6 +75,13 @@ fn handle(engine: &WalEngine, message: Message) -> Message {
     }
 }
 
+fn error(message: &str) -> Message {
+    Message {
+        opcode: wire::ERROR,
+        args: vec![message.as_bytes().to_vec()],
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
     if args.len() != 3 {
@@ -81,8 +92,86 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = WalEngine::open(&args[2], model)?;
     let mut input = BufReader::new(stdin().lock());
     let mut output = BufWriter::new(stdout().lock());
-    while let Some(msg) = wire::read_message(&mut input)? {
-        wire::write_message(&mut output, &handle(&engine, msg))?;
+
+    // First frame decides the protocol: HELLO negotiates, anything else is v1.
+    let first = match wire::read_message_any(&mut input)? {
+        Some((_, msg)) => msg,
+        None => return Ok(()),
+    };
+    let version = if first.opcode == wire::HELLO {
+        let client_versions = wire::parse_hello(&first)?;
+        let chosen = wire::negotiate(&client_versions, &wire::SUPPORTED_VERSIONS)?;
+        let caps = if chosen == PROTOCOL_VERSION_V2 {
+            Capabilities::v2()
+        } else {
+            Capabilities::v1()
+        };
+        wire::write_message_with_version(&mut output, &wire::welcome(chosen, &caps), chosen)?;
+        chosen
+    } else {
+        wire::write_message(&mut output, &handle(&engine, first))?;
+        PROTOCOL_VERSION
+    };
+
+    let mut pending_deadline: Option<(u64, Instant)> = None;
+    let mut cancel_next = false;
+    while let Some((_, msg)) = wire::read_message_any(&mut input)? {
+        let reply = if version == PROTOCOL_VERSION_V2 {
+            match msg.opcode {
+                wire::DEADLINE => match wire::parse_deadline(&msg) {
+                    Ok((id, millis)) => {
+                        pending_deadline =
+                            Some((id, Instant::now() + Duration::from_millis(millis)));
+                        Message {
+                            opcode: wire::OK,
+                            args: vec![],
+                        }
+                    }
+                    Err(e) => error(&e.to_string()),
+                },
+                wire::CANCEL => match wire::parse_cancel(&msg) {
+                    Ok(id) => {
+                        if pending_deadline.map(|(pid, _)| pid == id).unwrap_or(false) {
+                            pending_deadline = None;
+                            cancel_next = true;
+                        }
+                        Message {
+                            opcode: wire::OK,
+                            args: vec![],
+                        }
+                    }
+                    Err(e) => error(&e.to_string()),
+                },
+                wire::GOODBYE => {
+                    wire::write_message_with_version(
+                        &mut output,
+                        &Message {
+                            opcode: wire::OK,
+                            args: vec![],
+                        },
+                        version,
+                    )?;
+                    return Ok(());
+                }
+                _ => {
+                    if cancel_next {
+                        cancel_next = false;
+                        error("request cancelled")
+                    } else if let Some((_, deadline)) = pending_deadline.take() {
+                        if Instant::now() >= deadline {
+                            error("deadline exceeded")
+                        } else {
+                            handle(&engine, msg)
+                        }
+                    } else {
+                        handle(&engine, msg)
+                    }
+                }
+            }
+        } else {
+            handle(&engine, msg)
+        };
+        wire::write_message_with_version(&mut output, &reply, version)?;
     }
     Ok(())
 }
